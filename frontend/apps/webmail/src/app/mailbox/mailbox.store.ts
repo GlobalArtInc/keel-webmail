@@ -138,6 +138,14 @@ export class MailboxStore {
     }
   }
 
+  stillShown(shown: Listing | null, uid: number): Letter | undefined {
+    const held = this.listing();
+    if (held?.folder !== shown?.folder || held?.uidValidity !== shown?.uidValidity) {
+      return undefined;
+    }
+    return held?.letters.find((letter) => letter.uid === uid);
+  }
+
   async more(): Promise<void> {
     const listing = this.listing();
     const generation = this.generation;

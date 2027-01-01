@@ -105,6 +105,11 @@ export class FakeMail {
     this.box(folder).uidValidity = uidValidity;
   }
 
+  drop(folder: string): void {
+    this.boxes.delete(folder);
+    this.folders = this.folders.filter((each) => each.folder !== folder);
+  }
+
   emit(event: MailEvent): void {
     this.check('Event', event);
     for (const stream of this.streams) {

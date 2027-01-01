@@ -86,18 +86,21 @@ export class LetterViewComponent {
   });
 
   protected async delete(letter: Letter): Promise<void> {
-    const isFinal = this.store.currentFolder()?.role === 'trash';
-    const isAgreed =
-      !isFinal ||
-      (await this.confirms.confirm({
-        title: this.words.t('webmail.letter.delete_title'),
-        text: this.words.t('webmail.letter.delete_text'),
-        confirmLabel: this.words.t('webmail.letter.delete'),
-        cancelLabel: this.words.t('webmail.common.cancel'),
-        destructive: true,
-      }));
-    if (isAgreed) {
+    if (this.store.currentFolder()?.role !== 'trash') {
       await this.store.delete(letter);
+      return;
+    }
+    const asked = this.store.listing();
+    const isAgreed = await this.confirms.confirm({
+      title: this.words.t('webmail.letter.delete_title'),
+      text: this.words.t('webmail.letter.delete_text'),
+      confirmLabel: this.words.t('webmail.letter.delete'),
+      cancelLabel: this.words.t('webmail.common.cancel'),
+      destructive: true,
+    });
+    const still = this.store.stillShown(asked, letter.uid);
+    if (isAgreed && still) {
+      await this.store.delete(still);
     }
   }
 

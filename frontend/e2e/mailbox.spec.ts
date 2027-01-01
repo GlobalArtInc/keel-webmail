@@ -187,6 +187,33 @@ test('asks before deleting from the trash, and offers no spam or archive without
   expect(deeds(mail)).toEqual([[[2], 'delete']]);
 });
 
+test('deletes nothing when the trash went away while it was asking', async ({ page, mail }) => {
+  mail.fill('Trash', [
+    letter({
+      uid: 7,
+      name: 'Mum',
+      address: 'mum@example.net',
+      subject: 'Sunday lunch',
+      start: 'Your aunt is coming too.',
+      at: '2027-01-10T13:07:00Z',
+    }),
+  ]);
+  await enter(page, mail);
+  await expect.poll(() => mail.streams.size).toBe(1);
+  await chooseFolder(page, 'Trash');
+  await openLetter(page, 'Sunday lunch');
+  await act(page, 'delete');
+  const question = page.locator('phx-confirm');
+  await expect(question).toBeVisible();
+  mail.drop('Trash');
+  mail.tell('Trash');
+  await expect(row(page, GLAZE)).toBeVisible();
+  await question.getByRole('button', { name: 'webmail.letter.delete', exact: true }).click();
+  await expect(question).toHaveCount(0);
+  await expect(row(page, GLAZE)).toBeVisible();
+  expect(deeds(mail)).toEqual([]);
+});
+
 test('brings a letter back when it could not be deleted', async ({ page, mail }) => {
   await enter(page, mail);
   mail.refuseAct = { code: 'no_trash' };
