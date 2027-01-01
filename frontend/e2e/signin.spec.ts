@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, Page } from '@playwright/test';
 import { ADDRESS, PASSWORD } from './data';
 import { FakeMail } from './fake-mail';
@@ -82,9 +84,12 @@ test.describe('in a Russian browser', () => {
   test.use({ locale: 'ru-RU' });
 
   test('shows the Russian words, and the key where a word is missing', async ({ page, mail }) => {
-    mail.dictionary = { 'webmail.signin.forgot_help': 'Фикстура для {domain}' };
+    const key = 'webmail.signin.forgot_help';
+    const published = join(__dirname, '..', 'words', 'ru.json');
+    const help = (JSON.parse(readFileSync(published, 'utf8')) as Record<string, string>)[key];
+    mail.dictionary = { [key]: help };
     await page.goto(`${mail.origin}/#${encodeURIComponent(ADDRESS)}`);
-    await expect(page.getByText('Фикстура для example.org')).toBeVisible();
+    await expect(page.getByText(help.replace('{domain}', 'example.org'))).toBeVisible();
     await expect(page.getByTestId('submit')).toHaveText('webmail.signin.submit');
     await expect(page.locator('html')).toHaveAttribute('lang', 'ru');
     expect(mail.requests.map((each) => each.path)).toContain('/words/ru.json');

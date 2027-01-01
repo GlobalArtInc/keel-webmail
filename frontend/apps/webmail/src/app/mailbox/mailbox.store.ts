@@ -52,6 +52,10 @@ export class MailboxStore {
   readonly currentFolder = computed(() =>
     this.folders()?.find((folder) => folder.folder === this.current()),
   );
+  readonly cursor = computed(() => {
+    const next = this.listing()?.next;
+    return next ? `${this.shown()}:${next}` : null;
+  });
   readonly openLetter = computed(() =>
     this.listing()?.letters.find((letter) => letter.uid === this.openUid()),
   );
@@ -60,15 +64,17 @@ export class MailboxStore {
 
   private generation = 0;
   private awaited = '';
-  private openings = 0;
+  private notices = 0;
+  private chosen = false;
   private polling = false;
   private stopped = false;
+  private readonly shown = signal(0);
   private readonly leaving = new Map<string, Set<number>>();
   private readonly foldersSync = new Coalesced(() => this.readFolders());
   private readonly lettersSync = new Coalesced(() => this.readChanges());
   private readonly stream = new MailStream((signal) => this.api.events(signal), {
     opened: () => {
-      this.openings += 1;
+      this.notices += 1;
       this.refresh();
     },
     told: (event) => this.told(event),
@@ -90,10 +96,16 @@ export class MailboxStore {
     const place = (history.state as PlaceState | null)?.mail;
     this.stream.start();
     await this.foldersSync.request();
+    if (this.chosen) {
+      return;
+    }
     const wanted = this.folders()?.find(
       (folder) => folder.folder === place?.folder && folder.canOpen,
     );
     await this.load(wanted?.folder ?? this.folderOf('inbox')?.folder ?? FIRST_FOLDER);
+    if (this.chosen) {
+      return;
+    }
     const uid = place?.uid ?? null;
     this.openUid.set(
       wanted && this.listing()?.letters.some((each) => each.uid === uid) ? uid : null,
@@ -106,10 +118,11 @@ export class MailboxStore {
   }
 
   openFolder(folder: string): void {
-    if (folder === this.current() && this.status() !== 'failed') {
+    if (folder === this.current() && this.status() !== 'failed' && this.generation > 0) {
       this.closeLetter();
       return;
     }
+    this.chosen = true;
     this.openUid.set(null);
     void this.load(folder);
     this.remember(null, 'replace');
@@ -269,7 +282,7 @@ export class MailboxStore {
 
   private async load(folder: string): Promise<void> {
     const generation = ++this.generation;
-    const openings = this.openings;
+    const notices = this.notices;
     this.current.set(folder);
     this.moreFailed.set(false);
     if (this.listing()?.folder !== folder) {
@@ -285,10 +298,22 @@ export class MailboxStore {
       if (held?.folder === folder && held.uidValidity !== page.uidValidity) {
         this.closeLetter();
       }
-      this.listing.set(without(listingOf(folder, page), this.leavingFrom(folder)));
+      let listing = listingOf(folder, page);
+      while (this.isOpenBelow(listing)) {
+        const longer = appended(listing, await this.api.letters(this.me.box, folder, listing.next));
+        if (generation !== this.generation) {
+          return;
+        }
+        if (!longer) {
+          break;
+        }
+        listing = longer;
+      }
+      this.listing.set(without(listing, this.leavingFrom(folder)));
       this.status.set('ready');
+      this.shown.update((times) => times + 1);
       this.forgetGoneLetter();
-      if (openings !== this.openings) {
+      if (notices !== this.notices) {
         void this.lettersSync.request();
       }
     } catch (error) {
@@ -303,6 +328,7 @@ export class MailboxStore {
         return;
       }
       console.warn('the folder could not be read', code);
+      this.shown.update((times) => times + 1);
       if (!this.listing()) {
         this.status.set('failed');
         this.openUid.set(null);
@@ -363,6 +389,13 @@ export class MailboxStore {
     return uids;
   }
 
+  private isOpenBelow(listing: Listing): boolean {
+    const uid = this.openUid();
+    return (
+      uid !== null && listing.next !== null && listing.letters.every((letter) => letter.uid > uid)
+    );
+  }
+
   private forgetGoneLetter(): void {
     if (this.openUid() !== null && !this.openLetter()) {
       this.closeLetter();
@@ -395,6 +428,7 @@ export class MailboxStore {
     this.polling = false;
     void this.foldersSync.request();
     if (wasPolling || event.folder === this.current()) {
+      this.notices += 1;
       void this.lettersSync.request();
     }
   }
@@ -405,6 +439,7 @@ export class MailboxStore {
       return;
     }
     if (place.folder !== this.current()) {
+      this.chosen = true;
       void this.load(place.folder);
     }
     const letters = this.listing()?.letters ?? [];

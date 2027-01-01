@@ -6,6 +6,8 @@ describe('the sign-in page', () => {
     expect(addressOfHash('#anna%40example.org')).toBe('anna@example.org');
     expect(addressOfHash('#%E0%A4%A')).toBe('');
     expect(domainOf('anna@example.org')).toBe('example.org');
+    expect(domainOf('anna@call this number.example.org')).toBe('');
+    expect(domainOf('anna@example.org/reset')).toBe('');
     expect(pageDomain('webmail.example.net')).toBe('example.net');
     expect(pageDomain('panel.example.net')).toBe('');
   });

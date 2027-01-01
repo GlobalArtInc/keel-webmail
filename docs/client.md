@@ -41,7 +41,7 @@ again and fails when it differs from what is committed.
 
 `pnpm licences` allows MIT, Apache-2.0, BSD and ISC, and OFL for the fonts. What else the tools of
 the build bring is listed by name in `frontend/tools/licences.json`; nothing of that is shipped to
-the browser.
+the browser. These exceptions for the tools of the build and the tests were decided in review.
 
 ## Tests
 

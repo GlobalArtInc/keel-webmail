@@ -8,9 +8,12 @@ export interface SignInProblem {
   params: WordParams;
 }
 
+const DOMAIN_NAME = /^(?=.{1,253}$)(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}\p{N}-]{2,63}$/u;
+
 export function domainOf(address: string): string {
   const at = address.lastIndexOf('@');
-  return at < 0 ? '' : address.slice(at + 1).trim();
+  const domain = at < 0 ? '' : address.slice(at + 1).trim();
+  return DOMAIN_NAME.test(domain) ? domain : '';
 }
 
 export function pageDomain(host: string): string {

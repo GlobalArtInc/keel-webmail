@@ -7,10 +7,33 @@ const FONTS = '@fontsource/';
 const named = JSON.parse(readFileSync(new URL('licences.json', import.meta.url)));
 
 function passes(expression) {
-  return expression
-    .replace(/[()]/g, '')
-    .split(' OR ')
-    .some((alternative) => alternative.split(' AND ').every((licence) => ALLOWED.has(licence)));
+  const tokens = expression.match(/[()]|[^\s()]+/g) ?? [];
+  let at = 0;
+  const one = () => {
+    const token = tokens[at++];
+    if (token !== '(') {
+      return ALLOWED.has(token);
+    }
+    const inner = either();
+    return tokens[at++] === ')' && inner;
+  };
+  const both = () => {
+    let passed = one();
+    while (tokens[at] === 'AND') {
+      at += 1;
+      passed = one() && passed;
+    }
+    return passed;
+  };
+  const either = () => {
+    let passed = both();
+    while (tokens[at] === 'OR') {
+      at += 1;
+      passed = both() || passed;
+    }
+    return passed;
+  };
+  return either() && at === tokens.length;
 }
 
 function listed(...more) {

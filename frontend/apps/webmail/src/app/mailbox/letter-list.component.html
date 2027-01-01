@@ -92,7 +92,7 @@
             (retry)="store.more()"
           />
         } @else {
-          @for (cursor of [store.listing()?.next]; track cursor) {
+          @for (cursor of [store.cursor()]; track cursor) {
             @if (cursor) {
               <div class="state" mailReached (mailReached)="store.more()">
                 <phx-loader [loading]="true" />

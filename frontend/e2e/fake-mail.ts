@@ -74,6 +74,7 @@ export class FakeMail {
   private readonly boxes = new Map<string, Box>();
   private modSeq = 1;
   private gate: Promise<void> | null = null;
+  private pageGate: Promise<void> | null = null;
   private server: Server | null = null;
   origin = '';
 
@@ -130,6 +131,12 @@ export class FakeMail {
   holdActs(): () => void {
     let release: () => void = () => undefined;
     this.gate = new Promise((done) => (release = done));
+    return () => release();
+  }
+
+  holdPages(): () => void {
+    let release: () => void = () => undefined;
+    this.pageGate = new Promise((done) => (release = done));
     return () => release();
   }
 
@@ -231,6 +238,7 @@ export class FakeMail {
     } else if (path === `m/${this.number}/folders`) {
       this.send(response, 'Folders', { folders: this.counted() });
     } else if (path === `m/${this.number}/letters`) {
+      await this.pageGate;
       this.page(response, query);
     } else if (path === `m/${this.number}/letters/changes`) {
       this.changes(response, query);
