@@ -1,7 +1,7 @@
 FROM mirror.gcr.io/library/debian:13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl dovecot-imapd iproute2 jq procps strace util-linux \
+ && apt-get install -y --no-install-recommends ca-certificates curl dovecot-imapd iproute2 jq perl procps strace util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --user-group --no-create-home --shell /usr/sbin/nologin keel-webmail \
