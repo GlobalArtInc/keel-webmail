@@ -37,6 +37,26 @@ only the group of the server in front may open it. With `base_path` the path is 
 The headers of a request have 15 seconds to arrive. A connection that is kept open without a request
 is closed after the same time. The answer to a request begins within 30 seconds, or it is `too_slow`.
 
+## The mail server
+
+It has to accept `LOGIN` over the unix socket without TLS. Dovecot does, since it holds a connection
+without an address for a safe one.
+
+Dovecot also slows down an address that failed before, by up to 15 seconds. Everyone behind the unix
+socket is one address to it, so one person who guesses would slow down the sign-in of all. The client
+counts the failures of each person itself, and Dovecot has to leave it at that:
+
+```
+service anvil {
+  unix_listener anvil-auth-penalty {
+    mode = 0
+  }
+}
+```
+
+This holds for every other port of that Dovecot too. What is left there is its fixed delay of 2
+seconds for each failure.
+
 ## API
 
 Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contracts).

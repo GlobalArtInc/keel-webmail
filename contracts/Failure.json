@@ -29,6 +29,7 @@
         "sign_in_failed",
         "too_many_attempts",
         "mail_unavailable",
+        "too_slow",
         "signed_out",
         "internal"
       ]

@@ -132,7 +132,7 @@ sign_in t1 anna@example.org nope >/dev/null
 sign_in t2 none@example.org "$RIGHT" >/dev/null
 sign_in t3 idle@example.org "$RIGHT" >/dev/null
 sign_in t4 idle@example.org nope >/dev/null
-echo "     refused after: $(cat "$WORK"/t[1-4].time)"
+echo "     refused after: $(paste -sd" " "$WORK"/t[1-4].time | paste -sd" ")"
 same "the time of a refusal does not tell the reason" \
   "$(cat "$WORK"/t[1-4].time | awk 'NR == 1 { low = high = $1 } { low = $1 < low ? $1 : low; high = $1 > high ? $1 : high }
     END { print (low >= 3 && high - low <= 0.3) ? "even" : "uneven" }')" even
@@ -141,6 +141,7 @@ same "no session was left by them" "$(sessions)" 0
 same "the right password signs in" "$(sign_in one anna@example.org "$RIGHT") $(body one)" \
   '200 {"address":"anna@example.org"}'
 one=$(jar one)
+same "the failures before it do not slow it" "$(awk '{ print ($1 < 2) ? "fast" : "slow" }' "$WORK/one.time")" fast
 same "the cookie keeps to the host" \
   "$(grep -ci '^set-cookie: __Host-keel_mail=.*; Path=/; Secure; HttpOnly; SameSite=Strict' "$WORK/one.headers")" 1
 same "the session is known" "$(ask me me "$one")" 200
