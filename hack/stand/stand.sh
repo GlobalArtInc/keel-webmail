@@ -271,6 +271,29 @@ echo "     it took: $(cat "$WORK/hostile.time")"
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
 validity=$(field cold .uidValidity)
+last='UID FETCH 99951:100000 (UID BODY.PEEK[1]<0.1024>)'
+other='UID FETCH 50000:50049 (UID BODY.PEEK[1]<0.1024>)'
+probe() { perl /stand/probe.pl "$@"; }
+home=/var/vmail/$READER/Maildir/.Big
+find "$home" -maxdepth 1 -printf 'DIAG %TT %s %f\n'
+probe examine 'EXAMINE Big' "$last" "$last" "$other" NOOP 'EXAMINE Big' "$last"
+probe one 'EXAMINE Big' 'UID FETCH 100000 (UID BODY.PEEK[1]<0.1024>)' 'UID FETCH 99999 (UID BODY.PEEK[1]<0.1024>)'
+probe text 'EXAMINE Big' 'UID FETCH 100000 (UID BODY.PEEK[TEXT]<0.1024>)'
+probe select 'SELECT Big' "$last" "$last" CLOSE 'SELECT Big' "$last"
+find "$home" -maxdepth 1 -printf 'DIAG %TT %s %f\n'
+probe after-select 'EXAMINE Big' "$last" 'EXAMINE Big' "$last"
+sleep 5
+probe after-pause 'EXAMINE Big' "$last" 'EXAMINE Big' "$last"
+probe traced 'PAUSE 2' 'EXAMINE Big' "$last" &
+sleep 1
+strace -f -r -T -o /tmp/trace -p "$(pgrep -n -x imap)" 2>/dev/null &
+wait %+ 2>/dev/null || true
+sleep 4
+pkill strace || true
+sed -E 's/^[0-9]+ +//' /tmp/trace | awk '{ split($2, a, "("); n[a[1]]++; } END { for (k in n) print "DIAG calls", n[k], k }' | sort -k3 -nr | head -12
+grep -E 'open|rename|unlink|getdents' /tmp/trace | grep -vE 'getdents' | cut -c1-170 | head -70 | sed 's/^/DIAG /'
+awk '$2 > 0.02' /tmp/trace | cut -c1-170 | head -20 | sed 's/^/DIAG gap /'
+doveconf -n | grep -iE 'maildir|index|cache|locking|fsync|uidlist' | sed 's/^/DIAG /'
 letters warm Big "$validity.50000" >/dev/null
 same "the last page of 100000 letters" "$(letters end Big) $(in_time end)" "200 in time"
 same "a page in the middle of them" \
