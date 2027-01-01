@@ -5,7 +5,8 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 
-pub(super) const ANSWER_MAX: usize = 2 * 1024 * 1024;
+pub(super) const ANSWER_MAX: usize = 512 * 1024;
+pub(super) const LIST_MAX: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct Metered {
@@ -21,8 +22,8 @@ impl Metered {
         }
     }
 
-    pub(super) fn refill(&mut self) {
-        self.left = ANSWER_MAX;
+    pub(super) fn refill(&mut self, most: usize) {
+        self.left = most;
     }
 }
 

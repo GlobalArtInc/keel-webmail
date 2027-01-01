@@ -198,7 +198,7 @@ same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 20
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
 
 mailbox "$READER" "$RIGHT"
-doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Big
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Big
 seed "" 1 120
 same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
 reader=$(jar reader)
@@ -298,6 +298,15 @@ same "a page of long subjects is shown" \
 same "the page after them opens" \
   "$(letters novel_next Novel "$(field novel .next)") $(field novel_next '.letters | length')" "200 10"
 echo "     they took: $(cat "$WORK/crowd.time") and $(cat "$WORK/novel.time")"
+
+seed .Damaged 1 60
+chown root:root "/var/vmail/$READER/Maildir/.Damaged/cur/1700000040.M40.stand:2,"
+chmod 0600 "/var/vmail/$READER/Maildir/.Damaged/cur/1700000040.M40.stand:2,"
+same "a letter whose file cannot be read is shown among the others" \
+  "$(letters damaged Damaged) $(field damaged '[(.letters | length), (.letters[19, 20, 21] | "\(.uid) \(.subject)")] | join("|")')" \
+  "200 50|41 Letter 41|40 |39 Letter 39"
+same "the page after it opens too" \
+  "$(letters damaged_next Damaged "$(field damaged .next)") $(field damaged_next '.letters | length')" "200 10"
 
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"

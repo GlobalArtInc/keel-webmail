@@ -1,9 +1,10 @@
 mod letter;
 mod listing;
 mod meter;
+mod numbers;
 mod quote;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -19,7 +20,8 @@ use tokio::time::{Instant, timeout};
 
 use self::letter::{FIELD_BYTES, fill, uid};
 use self::listing::Listing;
-use self::meter::Metered;
+use self::meter::{ANSWER_MAX, LIST_MAX, Metered};
+use self::numbers::set;
 use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
@@ -111,6 +113,13 @@ impl Source for Imap {
     }
 }
 
+enum Reply {
+    Done,
+    Expunged,
+    No(Refusal),
+    Bad,
+}
+
 impl Examined {
     fn follow(&mut self, response: &Response<'_>) {
         match response {
@@ -132,11 +141,27 @@ impl Open {
     async fn ask(
         &mut self,
         command: &str,
-        mut take: impl FnMut(&[u8], &Response<'_>) + Send,
+        take: impl FnMut(&[u8], &Response<'_>) + Send,
     ) -> Result<(), Refusal> {
+        match self.reply(command, take).await? {
+            Reply::Done | Reply::Expunged => Ok(()),
+            Reply::No(refusal) => Err(refusal),
+            Reply::Bad => Err(Refusal::unavailable("the command was not understood")),
+        }
+    }
+
+    async fn reply(
+        &mut self,
+        command: &str,
+        mut take: impl FnMut(&[u8], &Response<'_>) + Send,
+    ) -> Result<Reply, Refusal> {
         let asked = Instant::now();
         let verb = command.split(' ').next();
-        self.session.get_mut().refill();
+        let most = match verb {
+            Some("LIST") => LIST_MAX,
+            _ => ANSWER_MAX,
+        };
+        self.session.get_mut().refill(most);
         let tag = self
             .session
             .run_command(command)
@@ -155,7 +180,7 @@ impl Open {
                 } if *own == tag => {
                     let milliseconds = asked.elapsed().as_millis();
                     tracing::debug!(verb, milliseconds, "the mail server answered");
-                    return done(status, outcome);
+                    return Ok(reply(status, outcome));
                 }
                 response => {
                     if let Some(examined) = &mut self.examined {
@@ -243,6 +268,65 @@ impl Open {
         }
         Ok(low)
     }
+
+    async fn read(
+        &mut self,
+        low: u32,
+        high: u32,
+        detail: Detail,
+    ) -> Result<BTreeMap<u32, Letter>, Refusal> {
+        let asked = match detail {
+            Detail::Whole => vec![format!("{ABOUT} ENVELOPE BODYSTRUCTURE")],
+            Detail::Bounded => {
+                let fields = FIELDS.map(|field| {
+                    format!("UID BODY.PEEK[HEADER.FIELDS ({field})]<0.{FIELD_BYTES}>")
+                });
+                [ABOUT.to_owned()].into_iter().chain(fields).collect()
+            }
+        };
+        let mut wanted: BTreeSet<u32> = (low..=high).collect();
+        let mut letters = BTreeMap::<u32, Letter>::new();
+        for items in asked {
+            if wanted.is_empty() {
+                break;
+            }
+            let mut answered = BTreeSet::new();
+            let fetch = format!("FETCH {} ({items})", set(wanted.iter().copied()));
+            let reply = self.reply(&fetch, |line, response| {
+                if let Response::Fetch(number, attributes) = response
+                    && wanted.contains(number)
+                {
+                    if attributes.iter().any(is_from_the_file) {
+                        answered.insert(*number);
+                    }
+                    fill(letters.entry(*number).or_default(), line, attributes);
+                }
+            });
+            match reply.await? {
+                Reply::Done | Reply::Expunged => {}
+                Reply::No(refusal) if letters.is_empty() => return Err(refusal),
+                Reply::No(_) if detail == Detail::Bounded => {
+                    let count = wanted.len() - answered.len();
+                    tracing::warn!(
+                        count,
+                        "letters that cannot be read are shown without headers"
+                    );
+                    wanted = answered;
+                }
+                Reply::No(_) => return Err(Refusal::Unreadable),
+                Reply::Bad => return Err(Refusal::unavailable("the command was not understood")),
+            }
+        }
+        letters.retain(|_, letter| letter.uid != 0);
+        Ok(letters)
+    }
+}
+
+fn is_from_the_file(attribute: &AttributeValue<'_>) -> bool {
+    matches!(
+        attribute,
+        AttributeValue::Rfc822Size(_) | AttributeValue::BodySection { .. }
+    )
 }
 
 #[async_trait]
@@ -283,30 +367,7 @@ impl Mailbox for Open {
             return Ok(page);
         }
         let low = high.saturating_sub(PAGE - 1).max(1);
-        let asked = match detail {
-            Detail::Whole => vec![format!("{ABOUT} ENVELOPE BODYSTRUCTURE")],
-            Detail::Bounded => {
-                let fields = FIELDS.map(|field| {
-                    format!("UID BODY.PEEK[HEADER.FIELDS ({field})]<0.{FIELD_BYTES}>")
-                });
-                [ABOUT.to_owned()].into_iter().chain(fields).collect()
-            }
-        };
-        let mut letters = BTreeMap::<u32, Letter>::new();
-        for items in asked {
-            self.ask(
-                &format!("FETCH {low}:{high} ({items})"),
-                |line, response| {
-                    if let Response::Fetch(number, attributes) = response
-                        && (low..=high).contains(number)
-                    {
-                        fill(letters.entry(*number).or_default(), line, attributes);
-                    }
-                },
-            )
-            .await?;
-        }
-        letters.retain(|_, letter| letter.uid != 0);
+        let letters = self.read(low, high, detail).await?;
         if low > 1 {
             let uid = match letters.get(&low) {
                 Some(letter) => letter.uid,
@@ -319,17 +380,17 @@ impl Mailbox for Open {
     }
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
-        let mut paths = BTreeMap::<String, Vec<String>>::new();
+        let mut paths = BTreeMap::<String, Vec<u32>>::new();
         for letter in &*letters {
             if let Some(part) = &letter.text {
                 let uids = paths.entry(part.path.clone()).or_default();
-                uids.push(letter.uid.to_string());
+                uids.push(letter.uid);
             }
         }
         for (path, uids) in paths {
             let fetch = format!(
                 "UID FETCH {} (UID BODY.PEEK[{path}]<0.{START_BYTES}>)",
-                uids.join(",")
+                set(uids)
             );
             self.ask(&fetch, |line, response| {
                 let Response::Fetch(_, attributes) = response else {
@@ -363,16 +424,16 @@ impl Mailbox for Open {
     }
 }
 
-fn done(status: &Status, outcome: &Outcome<'_>) -> Result<(), Refusal> {
+fn reply(status: &Status, outcome: &Outcome<'_>) -> Reply {
     match status {
-        Status::Ok => Ok(()),
+        Status::Ok => Reply::Done,
         Status::No => match outcome.information.as_deref().and_then(code) {
-            Some("EXPUNGEISSUED") => Ok(()),
-            Some("NONEXISTENT" | "CANNOT") => Err(Refusal::NoFolder),
-            Some(code) => Err(Refusal::unavailable(format!("refused with [{code}]"))),
-            None => Err(Refusal::unavailable("refused without a reason")),
+            Some("EXPUNGEISSUED") => Reply::Expunged,
+            Some("NONEXISTENT" | "CANNOT") => Reply::No(Refusal::NoFolder),
+            Some(code) => Reply::No(Refusal::unavailable(format!("refused with [{code}]"))),
+            None => Reply::No(Refusal::unavailable("refused without a reason")),
         },
-        _ => Err(Refusal::unavailable("the command was not understood")),
+        _ => Reply::Bad,
     }
 }
 
@@ -751,10 +812,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_letter_that_cannot_be_read_hides_neither_itself_nor_the_others() {
+        let damaged = |command: &str| {
+            let about = "(UID FLAGS INTERNALDATE RFC822.SIZE";
+            let (is_named, answer) = match command {
+                "EXAMINE \"INBOX\"" => {
+                    return "* 3 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n"
+                        .to_owned();
+                }
+                "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.8192>)"
+                | "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (TO)]<0.8192>)" => {
+                    return "TAG OK done\r\n".to_owned();
+                }
+                "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.8192>)" => {
+                    return "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (SUBJECT)]<0> \"Subject: Hi\")\r\n\
+                            TAG OK done\r\n"
+                        .to_owned();
+                }
+                other => (
+                    other.starts_with(&format!("FETCH 1:3 {about}")),
+                    "* 1 FETCH (UID 1 RFC822.SIZE 10)\r\n* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n\
+                     * 3 FETCH (UID 3 RFC822.SIZE 30)\r\nTAG NO [SERVERBUG] Internal error\r\n",
+                ),
+            };
+            assert!(is_named, "{command}");
+            answer.to_owned()
+        };
+        let mut open = opened(damaged).await;
+        let whole = open.page(&inbox(), None, Detail::Whole).await;
+        assert_eq!(whole, Err(Refusal::Unreadable));
+        let mut open = opened(damaged).await;
+        let page = open.page(&inbox(), None, Detail::Bounded).await.unwrap();
+        let shown: Vec<_> = page
+            .letters
+            .iter()
+            .map(|one| (one.uid, one.subject.as_str()))
+            .collect();
+        assert_eq!(shown, [(3, ""), (2, ""), (1, "Hi")]);
+        assert_eq!(page.letters[1].flags, [Flag::Seen]);
+    }
+
+    #[tokio::test]
     async fn an_answer_without_an_end_is_not_read_forever() {
         let line = format!("* OK {}\r\n", "a".repeat(1000));
-        let flood = line.repeat(meter::ANSWER_MAX / line.len() + 2);
+        let flood = line.repeat(ANSWER_MAX / line.len() + 2) + "TAG OK done\r\n";
+        assert!(flood.len() < LIST_MAX);
         let mut open = opened(move |_| flood.clone()).await;
+        assert_eq!(open.folders().await, Ok(Vec::new()));
         assert_eq!(open.answers().await, Err(Refusal::Unreadable));
     }
 

@@ -16,7 +16,7 @@ pub(crate) use folder::FolderName;
 pub(crate) use imap::Imap;
 #[cfg(fuzzing)]
 pub(crate) use imap::quoted;
-pub(crate) use places::{Place, Places};
+pub(crate) use places::{Place, Places, wait};
 pub(crate) use text::TextPart;
 
 pub(crate) const PAGE: u32 = 50;

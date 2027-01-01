@@ -60,6 +60,10 @@ seconds for each failure.
 Dovecot allows 10 connections of one mailbox from one address by default, and everyone behind the unix
 socket is one address. Set `mail_max_userip_connections` of the protocol `imap` to 50.
 
+When Dovecot cannot read the file of one letter it ends the connection, and a page with that letter
+would never open. Set `imap_fetch_failure = no-after` of the protocol `imap`: it then sends the other
+letters and says that one failed.
+
 Dovecot should ask only about its mailboxes. Debian includes `auth-system.conf.ext`, so PAM is asked
 first about every address. That slows each sign-in by one to two seconds and takes a refused one past
 the 3 seconds that hide its reason.
@@ -117,9 +121,10 @@ invisible ones out of `address` too. `to` names 20 people at most. `start` is up
 first 1024 bytes of the text, and of HTML only the words. All of them are words of a stranger: text,
 never markup.
 
-An answer of the mail server over 2 MiB, or one that is not understood, breaks the connection. A page
-is then read once more by parts whose length is bounded in advance: of `From`, `To` and `Subject` only
-the first 8 KiB of each. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
+An answer of the mail server over 512 KiB, or 2 MiB for the list of folders, and one that is not
+understood break the connection. A page is then read once more by parts whose length is bounded in
+advance: of `From`, `To` and `Subject` only the first 8 KiB of each. The same happens when the mail
+server could not read one of the letters. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
 shown as far as it goes, and an address that the cut may have shortened is left out. A letter without
 readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
 the others nor the next page.
@@ -131,10 +136,12 @@ among 100 000 letters. Opening a folder anew is slower in a Maildir: to read the
 looks through the whole directory, which took 0.5 to 1 second for 100 000 letters in CI. The same
 happens once after the directory changed.
 
-A session has up to two connections to the mail server, and they are used again. One is closed after a
+A session has up to two connections to the mail server, and all sessions of a mailbox together up to
+eight; a check of the password is not counted among them. They are used again. One is closed after a
 minute of rest, when its session is signed out, when every session of the mailbox ends, and when the
 mail server refuses the password. When `mail_connections` are taken, the one that rests longest is
-closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`.
+closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`. The
+same goes for the eight of a mailbox, among its own connections.
 
 Dovecot does not close the connections of a mailbox when its password changes or it is suspended. `GET
 me` is content with a connection that still answers, so no connection is used for longer than 5
