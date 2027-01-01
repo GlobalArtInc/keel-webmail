@@ -25,7 +25,7 @@ function listed(...more) {
 
 function refused(packages, exceptions) {
   return packages
-    .filter(({ name, licence }) => !passes(licence))
+    .filter(({ licence }) => !passes(licence))
     .filter(({ name, licence }) => !(name.startsWith(FONTS) && licence === 'OFL-1.1'))
     .filter(({ name, licence }) => !exceptions[name]?.includes(licence))
     .map(({ name, licence }) => `${name}: ${licence}`);

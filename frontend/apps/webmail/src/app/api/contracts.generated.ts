@@ -7,6 +7,16 @@ export type Deed =
       move: Target;
     };
 export type Mark = 'seen' | 'flagged' | 'answered' | 'forwarded';
+export type Flag = 'seen' | 'flagged' | 'answered' | 'forwarded' | 'draft' | 'deleted';
+export type MailEvent =
+  | {
+      box: string;
+      folder: string;
+    }
+  | {
+      box: string;
+      poll: boolean;
+    };
 export type Code =
   | 'bad_request'
   | 'wrong_origin'
@@ -22,24 +32,8 @@ export type Code =
   | 'folder_changed'
   | 'too_many_streams'
   | 'internal';
-export type Flag = 'seen' | 'flagged' | 'answered' | 'forwarded' | 'draft' | 'deleted';
 export type Role = 'inbox' | 'drafts' | 'sent' | 'junk' | 'trash' | 'archive';
-export type MailEvent =
-  | {
-      box: string;
-      folder: string;
-    }
-  | {
-      box: string;
-      poll: boolean;
-    };
 
-export interface Act {
-  folder: string;
-  uidValidity: number;
-  uids: number[];
-  action: Deed;
-}
 export interface Marks {
   add?: Mark[];
   remove?: Mark[];
@@ -47,44 +41,50 @@ export interface Marks {
 export interface Target {
   to: string;
 }
-export interface Changes {
+export interface Act {
+  action: Deed;
+  folder: string;
   uidValidity: number;
-  highestModSeq?: string | null;
-  total: number;
-  changed: Flagged[];
-  vanished: number[];
-  added: Letter[];
-  reload: boolean;
+  uids: number[];
 }
 export interface Flagged {
-  uid: number;
   flags: Flag[];
+  uid: number;
 }
 export interface Letter {
-  uid: number;
   flags: Flag[];
   from?: Person | null;
-  to: Person[];
-  subject: string;
-  received?: string | null;
   hasAttachments: boolean;
+  received?: string | null;
   size: number;
   start: string;
+  subject: string;
+  to: Person[];
+  uid: number;
 }
 export interface Person {
-  name: string;
   address: string;
+  name: string;
+}
+export interface Changes {
+  added: Letter[];
+  changed: Flagged[];
+  highestModSeq?: string | null;
+  reload: boolean;
+  total: number;
+  uidValidity: number;
+  vanished: number[];
 }
 export interface Failure {
   code: Code;
   retryAfter?: number | null;
 }
 export interface Folder {
+  canOpen: boolean;
   folder: string;
   name: string;
   parent?: string | null;
   role?: Role | null;
-  canOpen: boolean;
   total?: number | null;
   unread?: number | null;
 }
@@ -92,11 +92,11 @@ export interface Folders {
   folders: Folder[];
 }
 export interface Letters {
-  uidValidity: number;
   highestModSeq?: string | null;
-  total: number;
-  next?: string | null;
   letters: Letter[];
+  next?: string | null;
+  total: number;
+  uidValidity: number;
 }
 export interface Me {
   address: string;

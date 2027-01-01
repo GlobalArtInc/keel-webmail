@@ -29,6 +29,9 @@ export default tseslint.config(
   {
     files: ['**/*.html'],
     extends: [...angular.configs.templateRecommended, ...angular.configs.templateAccessibility],
+    rules: {
+      '@angular-eslint/template/elements-content': ['error', { allowList: ['label'] }],
+    },
   },
   {
     files: ['**/*.mjs'],
