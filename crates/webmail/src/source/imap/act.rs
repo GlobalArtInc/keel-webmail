@@ -131,6 +131,7 @@ mod tests {
             }
         })
         .await;
+        open.tells_vanished = None;
         let order = Order {
             folder: name(folder),
             uid_validity,
