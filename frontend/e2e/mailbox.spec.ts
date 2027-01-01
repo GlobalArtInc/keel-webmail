@@ -1,7 +1,17 @@
 import { expect, Page } from '@playwright/test';
 import { letter } from './data';
 import { FakeMail } from './fake-mail';
-import { chooseFolder, enter, folder, isNarrow, openLetter, row, rows, test } from './fixtures';
+import {
+  act,
+  chooseFolder,
+  enter,
+  folder,
+  isNarrow,
+  openLetter,
+  row,
+  rows,
+  test,
+} from './fixtures';
 
 const GLAZE = 'Glaze samples for the hotel order';
 const THURSDAY = 'Can we move Thursday to 15:00?';
