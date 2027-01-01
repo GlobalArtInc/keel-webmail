@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Act",
+  "type": "object",
+  "properties": {
+    "action": {
+      "$ref": "#/$defs/Deed"
+    },
+    "folder": {
+      "type": "string"
+    },
+    "uidValidity": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "uids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 1
+      },
+      "maxItems": 500,
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "folder",
+    "uidValidity",
+    "uids",
+    "action"
+  ],
+  "$defs": {
+    "Deed": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "delete"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "flags": {
+              "$ref": "#/$defs/Marks"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "flags"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "move": {
+              "$ref": "#/$defs/Target"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "move"
+          ]
+        }
+      ]
+    },
+    "Mark": {
+      "type": "string",
+      "enum": [
+        "seen",
+        "flagged",
+        "answered",
+        "forwarded"
+      ]
+    },
+    "Marks": {
+      "type": "object",
+      "properties": {
+        "add": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Mark"
+          }
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Mark"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Target": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "to"
+      ]
+    }
+  }
+}

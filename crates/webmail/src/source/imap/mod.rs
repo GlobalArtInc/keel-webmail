@@ -1,16 +1,21 @@
+mod act;
+mod changes;
 mod letter;
 mod listing;
 mod meter;
+mod numbers;
 mod quote;
+mod watch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use async_imap::error::Error;
 use async_imap::imap_proto::{
-    AttributeValue, MailboxDatum, Outcome, Response, ResponseCode, Status, StatusAttribute,
+    AttributeValue, Capability, MailboxDatum, Outcome, Response, ResponseCode, Status,
+    StatusAttribute,
 };
 use async_imap::{Client, Session};
 use async_trait::async_trait;
@@ -19,11 +24,13 @@ use tokio::time::{Instant, timeout};
 
 use self::letter::{FIELD_BYTES, fill, uid};
 use self::listing::Listing;
-use self::meter::Metered;
+use self::meter::{ANSWER_MAX, LIST_MAX, Metered};
+use self::numbers::set;
 use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
-    Cursor, Detail, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal, Source,
+    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, Order, PAGE, Page, Place,
+    Refusal, Since, Source, Tell,
 };
 use crate::address::Address;
 use crate::secret::Secret;
@@ -32,6 +39,7 @@ pub(crate) use self::quote::quoted;
 
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
 const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
+const ROUNDS: usize = 3;
 const ABOUT: &str = "UID FLAGS INTERNALDATE RFC822.SIZE";
 const FIELDS: [&str; 3] = ["FROM", "TO", "SUBJECT"];
 const LIST: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))";
@@ -49,6 +57,7 @@ struct Examined {
 
 struct Open {
     session: Session<Metered>,
+    tells_vanished: Option<bool>,
     examined: Option<Examined>,
     _place: Place,
 }
@@ -87,6 +96,7 @@ impl Imap {
         match client.login(address.as_str(), password.reveal()).await {
             Ok(session) => Ok(Open {
                 session,
+                tells_vanished: None,
                 examined: None,
                 _place: place,
             }),
@@ -111,11 +121,28 @@ impl Source for Imap {
     }
 }
 
+enum Reply {
+    Done,
+    Expunged,
+    No(Refusal),
+    Bad,
+}
+
 impl Examined {
     fn follow(&mut self, response: &Response<'_>) {
         match response {
             Response::MailboxData(MailboxDatum::Exists(count)) => self.total = *count,
             Response::Expunge(_) => self.total = self.total.saturating_sub(1),
+            Response::Vanished {
+                earlier: false,
+                uids,
+            } => {
+                let count = uids.iter().fold(0_u32, |count, run| {
+                    let more = run.end().abs_diff(*run.start()).saturating_add(1);
+                    count.saturating_add(more)
+                });
+                self.total = self.total.saturating_sub(count);
+            }
             Response::MailboxData(MailboxDatum::Status { status, .. }) => {
                 for attribute in status {
                     if let StatusAttribute::HighestModSeq(number) = attribute {
@@ -132,21 +159,34 @@ impl Open {
     async fn ask(
         &mut self,
         command: &str,
-        mut take: impl FnMut(&[u8], &Response<'_>) + Send,
+        take: impl FnMut(&[u8], &Response<'_>) + Send,
     ) -> Result<(), Refusal> {
+        match self.reply(command, take).await? {
+            Reply::Done | Reply::Expunged => Ok(()),
+            Reply::No(refusal) => Err(refusal),
+            Reply::Bad => Err(not_understood()),
+        }
+    }
+
+    async fn reply(
+        &mut self,
+        command: &str,
+        mut take: impl FnMut(&[u8], &Response<'_>) + Send,
+    ) -> Result<Reply, Refusal> {
         let asked = Instant::now();
         let verb = command.split(' ').next();
-        self.session.get_mut().refill();
+        let most = match verb {
+            Some("LIST" | "NOOP" | "NOTIFY" | "STATUS") => LIST_MAX,
+            _ => ANSWER_MAX,
+        };
+        self.session.get_mut().refill(most);
         let tag = self
             .session
             .run_command(command)
             .await
             .map_err(|error| refusal(&error))?;
         loop {
-            let answer = self.session.read_response().await;
-            let answer = answer
-                .map_err(|error| broken(&error))?
-                .ok_or_else(|| Refusal::unavailable("the connection was closed"))?;
+            let answer = arrived(self.session.read_response().await)?;
             match answer.parsed() {
                 Response::Done {
                     tag: own,
@@ -155,7 +195,7 @@ impl Open {
                 } if *own == tag => {
                     let milliseconds = asked.elapsed().as_millis();
                     tracing::debug!(verb, milliseconds, "the mail server answered");
-                    return done(status, outcome);
+                    return Ok(reply(status, outcome));
                 }
                 response => {
                     if let Some(examined) = &mut self.examined {
@@ -167,29 +207,54 @@ impl Open {
         }
     }
 
+    async fn enable(&mut self) -> Result<(), Refusal> {
+        if self.tells_vanished.is_none() {
+            let mut is_enabled = false;
+            self.reply("ENABLE QRESYNC", |_, response| {
+                if let Response::Capabilities(enabled) = response {
+                    is_enabled = enabled.iter().any(|one| {
+                        matches!(one, Capability::Atom(name) if name.eq_ignore_ascii_case("QRESYNC"))
+                    });
+                }
+            })
+            .await?;
+            self.tells_vanished = Some(is_enabled);
+        }
+        Ok(())
+    }
+
     async fn is_still_open(&mut self, folder: &FolderName) -> Result<bool, Refusal> {
         let examined = self.examined.as_ref();
         let Some(known) = examined.filter(|one| one.folder == *folder) else {
             return Ok(false);
         };
         let known = known.uid_validity;
-        let mut is_same = false;
         let status = format!("STATUS {} (UIDVALIDITY HIGHESTMODSEQ)", quoted(folder));
-        let outcome = self.ask(&status, |_, response| {
-            if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response {
-                is_same = status.contains(&StatusAttribute::UidValidity(known));
+        for _ in 0..ROUNDS {
+            let mut is_same = false;
+            let outcome = self.ask(&status, |_, response| {
+                if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response {
+                    is_same = status.contains(&StatusAttribute::UidValidity(known));
+                }
+            });
+            match outcome.await {
+                Ok(()) if is_same => {}
+                Ok(()) | Err(Refusal::NoFolder) => return Ok(false),
+                Err(refusal) => return Err(refusal),
             }
-        });
-        match outcome.await {
-            Ok(()) if is_same => self.ask("NOOP", |_, _| {}).await.map(|()| true),
-            Ok(()) | Err(Refusal::NoFolder) => Ok(false),
-            Err(refusal) => Err(refusal),
+            let mut is_news = false;
+            self.ask("NOOP", |_, _| is_news = true).await?;
+            if !is_news {
+                break;
+            }
         }
+        Ok(true)
     }
 
     async fn examine(&mut self, folder: &FolderName) -> Result<(u32, Option<u64>, u32), Refusal> {
         if !self.is_still_open(folder).await? {
             self.examined = None;
+            self.enable().await?;
             let mut total = 0;
             let mut validity = None;
             let mut highest_mod_seq = None;
@@ -243,6 +308,65 @@ impl Open {
         }
         Ok(low)
     }
+
+    async fn read(
+        &mut self,
+        low: u32,
+        high: u32,
+        detail: Detail,
+    ) -> Result<BTreeMap<u32, Letter>, Refusal> {
+        let asked = match detail {
+            Detail::Whole => vec![format!("{ABOUT} ENVELOPE BODYSTRUCTURE")],
+            Detail::Bounded => {
+                let fields = FIELDS.map(|field| {
+                    format!("UID BODY.PEEK[HEADER.FIELDS ({field})]<0.{FIELD_BYTES}>")
+                });
+                [ABOUT.to_owned()].into_iter().chain(fields).collect()
+            }
+        };
+        let mut wanted: BTreeSet<u32> = (low..=high).collect();
+        let mut letters = BTreeMap::<u32, Letter>::new();
+        for items in asked {
+            if wanted.is_empty() {
+                break;
+            }
+            let mut answered = BTreeSet::new();
+            let fetch = format!("FETCH {} ({items})", set(wanted.iter().copied()));
+            let reply = self.reply(&fetch, |line, response| {
+                if let Response::Fetch(number, attributes) = response
+                    && wanted.contains(number)
+                {
+                    if attributes.iter().any(is_from_the_file) {
+                        answered.insert(*number);
+                    }
+                    fill(letters.entry(*number).or_default(), line, attributes);
+                }
+            });
+            match reply.await? {
+                Reply::Done | Reply::Expunged => {}
+                Reply::No(refusal) if letters.is_empty() => return Err(refusal),
+                Reply::No(_) if detail == Detail::Bounded => {
+                    let count = wanted.len() - answered.len();
+                    tracing::warn!(
+                        count,
+                        "letters that cannot be read are shown without headers"
+                    );
+                    wanted = answered;
+                }
+                Reply::No(_) => return Err(Refusal::Unreadable),
+                Reply::Bad => return Err(not_understood()),
+            }
+        }
+        letters.retain(|_, letter| letter.uid != 0);
+        Ok(letters)
+    }
+}
+
+fn is_from_the_file(attribute: &AttributeValue<'_>) -> bool {
+    matches!(
+        attribute,
+        AttributeValue::Rfc822Size(_) | AttributeValue::BodySection { .. }
+    )
 }
 
 #[async_trait]
@@ -283,30 +407,7 @@ impl Mailbox for Open {
             return Ok(page);
         }
         let low = high.saturating_sub(PAGE - 1).max(1);
-        let asked = match detail {
-            Detail::Whole => vec![format!("{ABOUT} ENVELOPE BODYSTRUCTURE")],
-            Detail::Bounded => {
-                let fields = FIELDS.map(|field| {
-                    format!("UID BODY.PEEK[HEADER.FIELDS ({field})]<0.{FIELD_BYTES}>")
-                });
-                [ABOUT.to_owned()].into_iter().chain(fields).collect()
-            }
-        };
-        let mut letters = BTreeMap::<u32, Letter>::new();
-        for items in asked {
-            self.ask(
-                &format!("FETCH {low}:{high} ({items})"),
-                |line, response| {
-                    if let Response::Fetch(number, attributes) = response
-                        && (low..=high).contains(number)
-                    {
-                        fill(letters.entry(*number).or_default(), line, attributes);
-                    }
-                },
-            )
-            .await?;
-        }
-        letters.retain(|_, letter| letter.uid != 0);
+        let letters = self.read(low, high, detail).await?;
         if low > 1 {
             let uid = match letters.get(&low) {
                 Some(letter) => letter.uid,
@@ -318,18 +419,27 @@ impl Mailbox for Open {
         Ok(page)
     }
 
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal> {
+        self.difference(folder, since, detail).await
+    }
+
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
-        let mut paths = BTreeMap::<String, Vec<String>>::new();
+        let mut paths = BTreeMap::<String, Vec<u32>>::new();
         for letter in &*letters {
             if let Some(part) = &letter.text {
                 let uids = paths.entry(part.path.clone()).or_default();
-                uids.push(letter.uid.to_string());
+                uids.push(letter.uid);
             }
         }
         for (path, uids) in paths {
             let fetch = format!(
                 "UID FETCH {} (UID BODY.PEEK[{path}]<0.{START_BYTES}>)",
-                uids.join(",")
+                set(uids)
             );
             self.ask(&fetch, |line, response| {
                 let Response::Fetch(_, attributes) = response else {
@@ -355,6 +465,21 @@ impl Mailbox for Open {
         Ok(())
     }
 
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
+        self.carry_out(order).await
+    }
+
+    async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal> {
+        self.begin_watch(standings).await
+    }
+
+    async fn news(&mut self, tell: Tell<'_>) -> Refusal {
+        match self.wait(tell).await {
+            Err(refusal) => refusal,
+            Ok(never) => match never {},
+        }
+    }
+
     async fn sign_out(mut self: Box<Self>) {
         match timeout(SIGN_OUT_WITHIN, self.session.logout()).await {
             Ok(Ok(())) => {}
@@ -363,17 +488,28 @@ impl Mailbox for Open {
     }
 }
 
-fn done(status: &Status, outcome: &Outcome<'_>) -> Result<(), Refusal> {
+fn not_understood() -> Refusal {
+    Refusal::unavailable("the command was not understood")
+}
+
+fn reply(status: &Status, outcome: &Outcome<'_>) -> Reply {
     match status {
-        Status::Ok => Ok(()),
+        Status::Ok => Reply::Done,
+        Status::No if outcome.code == Some(ResponseCode::TryCreate) => Reply::No(Refusal::NoFolder),
         Status::No => match outcome.information.as_deref().and_then(code) {
-            Some("EXPUNGEISSUED") => Ok(()),
-            Some("NONEXISTENT" | "CANNOT") => Err(Refusal::NoFolder),
-            Some(code) => Err(Refusal::unavailable(format!("refused with [{code}]"))),
-            None => Err(Refusal::unavailable("refused without a reason")),
+            Some("EXPUNGEISSUED") => Reply::Expunged,
+            Some("NONEXISTENT" | "CANNOT") => Reply::No(Refusal::NoFolder),
+            Some(code) => Reply::No(Refusal::unavailable(format!("refused with [{code}]"))),
+            None => Reply::No(Refusal::unavailable("refused without a reason")),
         },
-        _ => Err(Refusal::unavailable("the command was not understood")),
+        _ => Reply::Bad,
     }
+}
+
+fn arrived<T>(answer: io::Result<Option<T>>) -> Result<T, Refusal> {
+    answer
+        .map_err(|error| broken(&error))?
+        .ok_or_else(|| Refusal::unavailable("the connection was closed"))
 }
 
 fn broken(error: &io::Error) -> Refusal {
@@ -505,17 +641,25 @@ mod tests {
         assert!(matches!(refusal.err(), Some(Refusal::Unavailable(_))));
     }
 
-    async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
+    pub(super) async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
         let (near, far) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let (read, mut write) = far.into_split();
             write.write_all(b"* OK ready\r\n").await.unwrap();
             let mut lines = BufReader::new(read).lines();
+            let mut is_selected = false;
             while let Some(line) = lines.next_line().await.unwrap() {
                 let (tag, command) = line.split_once(' ').unwrap();
-                let answer = match command.starts_with("LOGIN") {
-                    true => "TAG OK in\r\n".to_owned(),
-                    false => answer(command),
+                match command.split(' ').next() {
+                    Some("SELECT" | "EXAMINE") => is_selected = true,
+                    Some("UNSELECT") => is_selected = false,
+                    _ => {}
+                }
+                let answer = match command {
+                    "ENABLE QRESYNC" if is_selected => "TAG BAD Not now.\r\n".to_owned(),
+                    "ENABLE QRESYNC" => "* ENABLED QRESYNC\r\nTAG OK done\r\n".to_owned(),
+                    _ if command.starts_with("LOGIN") => "TAG OK in\r\n".to_owned(),
+                    _ => answer(command),
                 };
                 let answer = answer.replace("TAG", tag);
                 if write.write_all(answer.as_bytes()).await.is_err() {
@@ -529,6 +673,7 @@ mod tests {
         let session = session.map_err(|(error, _)| error).unwrap();
         Open {
             session,
+            tells_vanished: None,
             examined: None,
             _place: place().await,
         }
@@ -536,7 +681,7 @@ mod tests {
 
     const EMPTY: &str = "ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)";
 
-    fn mailbox(uids: Vec<u32>) -> impl Fn(&str) -> String + Send + 'static {
+    pub(super) fn mailbox(uids: Vec<u32>) -> impl Fn(&str) -> String + Send + 'static {
         move |command| {
             if command.starts_with("EXAMINE") {
                 let count = uids.len();
@@ -561,7 +706,7 @@ mod tests {
         }
     }
 
-    fn inbox() -> FolderName {
+    pub(super) fn inbox() -> FolderName {
         FolderName::parse("INBOX").unwrap()
     }
 
@@ -637,11 +782,14 @@ mod tests {
             log.lock().unwrap().push(command.to_owned());
             let news = match command {
                 "STATUS \"INBOX\" (UIDVALIDITY HIGHESTMODSEQ)" => {
-                    "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n"
+                    match kept.lock().unwrap().contains(&5) {
+                        true => "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 77)\r\n",
+                        false => "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n",
+                    }
                 }
-                "NOOP" => {
-                    *kept.lock().unwrap() = vec![6, 7, 8, 9];
-                    "* 1 EXPUNGE\r\n* 4 EXISTS\r\n"
+                "NOOP" if kept.lock().unwrap().contains(&5) => {
+                    *kept.lock().unwrap() = vec![7, 8, 9];
+                    "* 1 EXPUNGE\r\n* VANISHED 6\r\n* VANISHED (EARLIER) 1:4\r\n"
                 }
                 _ => return mailbox(kept.lock().unwrap().clone())(command),
             };
@@ -651,9 +799,9 @@ mod tests {
         let first = open.page(&inbox(), None, Detail::Whole).await.unwrap();
         assert_eq!((first.total, first.highest_mod_seq), (3, Some(77)));
         let second = open.page(&inbox(), None, Detail::Whole).await.unwrap();
-        assert_eq!((second.total, second.highest_mod_seq), (4, Some(90)));
+        assert_eq!((second.total, second.highest_mod_seq), (1, Some(90)));
         let uids: Vec<_> = second.letters.iter().map(|letter| letter.uid).collect();
-        assert_eq!(uids, [9, 8, 7, 6]);
+        assert_eq!(uids, [7]);
         let other = FolderName::parse("Sent").unwrap();
         open.page(&other, None, Detail::Whole).await.unwrap();
         open.page(&inbox(), None, Detail::Whole).await.unwrap();
@@ -665,8 +813,8 @@ mod tests {
         assert_eq!(
             verbs,
             [
-                "EXAMINE", "FETCH", "STATUS", "NOOP", "FETCH", "EXAMINE", "FETCH", "EXAMINE",
-                "FETCH"
+                "EXAMINE", "FETCH", "STATUS", "NOOP", "STATUS", "NOOP", "FETCH", "EXAMINE",
+                "FETCH", "EXAMINE", "FETCH"
             ]
         );
     }
@@ -676,6 +824,7 @@ mod tests {
         for (answer, refusal) in [
             ("TAG NO [NONEXISTENT] No such: Secret", Refusal::NoFolder),
             ("TAG NO [CANNOT] Invalid name: Secret", Refusal::NoFolder),
+            ("TAG NO [TRYCREATE] No such: Secret", Refusal::NoFolder),
             (
                 "TAG NO [SERVERBUG] Secret",
                 Refusal::unavailable("refused with [SERVERBUG]"),
@@ -751,11 +900,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_letter_that_cannot_be_read_hides_neither_itself_nor_the_others() {
+        let damaged = |command: &str| {
+            let about = "(UID FLAGS INTERNALDATE RFC822.SIZE";
+            let (is_named, answer) = match command {
+                "EXAMINE \"INBOX\"" => {
+                    return "* 3 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n"
+                        .to_owned();
+                }
+                "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.8192>)"
+                | "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (TO)]<0.8192>)" => {
+                    return "TAG OK done\r\n".to_owned();
+                }
+                "FETCH 1,3 (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.8192>)" => {
+                    return "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (SUBJECT)]<0> \"Subject: Hi\")\r\n\
+                            TAG OK done\r\n"
+                        .to_owned();
+                }
+                other => (
+                    other.starts_with(&format!("FETCH 1:3 {about}")),
+                    "* 1 FETCH (UID 1 RFC822.SIZE 10)\r\n* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n\
+                     * 3 FETCH (UID 3 RFC822.SIZE 30)\r\nTAG NO [SERVERBUG] Internal error\r\n",
+                ),
+            };
+            assert!(is_named, "{command}");
+            answer.to_owned()
+        };
+        let mut open = opened(damaged).await;
+        let whole = open.page(&inbox(), None, Detail::Whole).await;
+        assert_eq!(whole, Err(Refusal::Unreadable));
+        let mut open = opened(damaged).await;
+        let page = open.page(&inbox(), None, Detail::Bounded).await.unwrap();
+        let shown: Vec<_> = page
+            .letters
+            .iter()
+            .map(|one| (one.uid, one.subject.as_str()))
+            .collect();
+        assert_eq!(shown, [(3, ""), (2, ""), (1, "Hi")]);
+        assert_eq!(page.letters[1].flags, [Flag::Seen]);
+    }
+
+    #[tokio::test]
     async fn an_answer_without_an_end_is_not_read_forever() {
         let line = format!("* OK {}\r\n", "a".repeat(1000));
-        let flood = line.repeat(meter::ANSWER_MAX / line.len() + 2);
+        let flood = line.repeat(ANSWER_MAX / line.len() + 100) + "TAG OK done\r\n";
+        assert!(flood.len() < LIST_MAX);
         let mut open = opened(move |_| flood.clone()).await;
-        assert_eq!(open.answers().await, Err(Refusal::Unreadable));
+        for command in [LIST, "STATUS INBOX (MESSAGES)", "NOOP"] {
+            assert_eq!(open.ask(command, |_, _| {}).await, Ok(()));
+        }
+        let outcome = open.ask("UNSELECT", |_, _| {}).await;
+        assert_eq!(outcome, Err(Refusal::Unreadable));
     }
 
     #[tokio::test]

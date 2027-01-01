@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
 use super::*;
@@ -15,7 +17,8 @@ use crate::config::Limits;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
-    Cursor, Detail, Flag, Folder, FolderName, Letter, Mailbox, Page, Person, Place, Role, Source,
+    Action, Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Mark,
+    Order, Page, Person, Place, Role, Since, Source, Tell,
 };
 
 const START: u64 = 1_800_000_000;
@@ -25,9 +28,12 @@ struct Server {
     passwords: Mutex<HashMap<String, String>>,
     is_away: Mutex<bool>,
     is_stuck: Mutex<bool>,
+    is_slow: Mutex<bool>,
     is_cut: Mutex<bool>,
     asked: AtomicUsize,
     open: AtomicUsize,
+    orders: Mutex<Vec<Order>>,
+    bell: Notify,
 }
 
 impl Server {
@@ -129,11 +135,59 @@ impl Mailbox for Opened {
         }
     }
 
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal> {
+        self.still()?;
+        if since.uid_validity != 9 {
+            return Err(Refusal::FolderChanged);
+        }
+        if folder.as_str() == "Hostile" && detail == Detail::Whole {
+            return Err(Refusal::Unreadable);
+        }
+        let changed = since.shown.map(|(from, _)| Flagged {
+            uid: from,
+            flags: vec![Flag::Flagged],
+        });
+        Ok(Difference {
+            uid_validity: 9,
+            highest_mod_seq: since.mod_seq.map(|known| known + 1),
+            total: 2,
+            changed: changed.into_iter().collect(),
+            vanished: since.shown.map(|(_, to)| to).into_iter().collect(),
+            added: vec![letter(8)],
+            reload: false,
+        })
+    }
+
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
         for letter in letters {
             letter.start = "Hi there".to_owned();
         }
         Ok(())
+    }
+
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
+        self.still()?;
+        if order.folder.as_str() == "Bare" {
+            return Err(Refusal::NoTrash);
+        }
+        self.server.orders.lock().unwrap().push(order.clone());
+        Ok(())
+    }
+
+    async fn watch(&mut self, _: Tell<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    async fn news(&mut self, tell: Tell<'_>) -> Refusal {
+        loop {
+            self.server.bell.notified().await;
+            tell(FolderName::parse("Счета").unwrap(), None);
+        }
     }
 
     async fn sign_out(self: Box<Self>) {}
@@ -152,6 +206,10 @@ impl Source for Door {
         if is_stuck {
             sleep(Duration::from_secs(600)).await;
         }
+        let is_slow = *self.0.is_slow.lock().unwrap();
+        if is_slow {
+            sleep(Duration::from_secs(2)).await;
+        }
         if *self.0.is_away.lock().unwrap() {
             return Err(Refusal::Unavailable("away".to_owned()));
         }
@@ -165,6 +223,7 @@ impl Source for Door {
 
 struct Site {
     _home: tempfile::TempDir,
+    time: Arc<AtomicU64>,
     server: Arc<Server>,
     router: Router,
     base: &'static str,
@@ -203,22 +262,29 @@ impl Site {
     fn new(base: &'static str, host: &'static str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let time = Arc::new(AtomicU64::new(START));
-        let clock: Clock = Arc::new(move || time.load(Ordering::SeqCst));
+        let shown = time.clone();
+        let clock: Clock = Arc::new(move || shown.load(Ordering::SeqCst));
         let server = Arc::new(Server::default());
         server.set("anna@example.org", &RIGHT);
         let source = Arc::new(Door(server.clone()));
         let most = Limits::default().mail_connections;
         let connections = Arc::new(Connections::new(source, most));
+        let sessions = Sessions::open(home.path().join("s"), clock.clone());
+        let sessions = Arc::new(sessions.unwrap());
+        let checks = Arc::new(Checks::new(connections.clone(), Duration::from_secs(30)));
+        let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
         let app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
-            connections.clone(),
-            Checks::new(connections, Duration::from_secs(30)),
-            Arc::new(Sessions::open(home.path().join("s"), clock.clone()).unwrap()),
+            connections,
+            checks,
+            sessions,
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
             Guard::new(&Limits::default()),
+            Arc::new(watches),
         );
         Self {
             _home: home,
+            time,
             server,
             router: router(app),
             base: if base == "/" { "" } else { base },
@@ -266,6 +332,13 @@ impl Site {
         self.send(request.body(body.into()).unwrap()).await
     }
 
+    async fn act(&self, own: &str, jar: &str, body: &Value) -> Answer {
+        let path = format!("{own}/letters/act");
+        let request = self.change(&path).header("cookie", jar);
+        self.send(request.body(body.to_string().into()).unwrap())
+            .await
+    }
+
     async fn post(&self, path: &str, jar: &str) -> Answer {
         let request = self.change(path).header("cookie", jar);
         self.send(request.body(Body::empty()).unwrap()).await
@@ -274,6 +347,12 @@ impl Site {
     async fn get(&self, path: &str, jar: &str) -> Answer {
         let request = self.request("GET", path).header("cookie", jar);
         self.send(request.body(Body::empty()).unwrap()).await
+    }
+
+    async fn listen(&self, jar: &str) -> Response {
+        let request = self.request("GET", "/api/events").header("cookie", jar);
+        let request = request.body(Body::empty()).unwrap();
+        self.router.clone().oneshot(request).await.unwrap()
     }
 
     async fn me(&self, jar: &str) -> Answer {
@@ -675,6 +754,243 @@ async fn a_question_about_letters_is_checked_before_it_is_asked() {
         let answer = site.get(&format!("{own}/letters?{query}"), &jar).await;
         assert_eq!(answer.code(), code);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_changes_of_a_folder_are_answered_as_the_contract_says() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    for (query, code) in [
+        ("folder=INBOX", (400, "bad_request")),
+        ("folder=INBOX&uidValidity=9&since=x", (400, "bad_request")),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=1",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=3&to=2",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=0&to=2",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=8&since=5",
+            (409, "folder_changed"),
+        ),
+    ] {
+        let answer = site
+            .get(&format!("{own}/letters/changes?{query}"), &jar)
+            .await;
+        assert_eq!(answer.code(), code, "{query}");
+    }
+    for folder in ["INBOX", "Hostile"] {
+        let path = format!(
+            "{own}/letters/changes?folder={folder}&uidValidity=9&since=1152921504606846976&from=3&to=7"
+        );
+        let answer = site.get(&path, &jar).await;
+        assert_eq!(answer.body["added"][0]["start"], "Hi there");
+        let mut body = answer.body;
+        body["added"] = json!([]);
+        assert_eq!(
+            body,
+            json!({
+                "uidValidity": 9, "highestModSeq": "1152921504606846977", "total": 2,
+                "changed": [{ "uid": 3, "flags": ["flagged"] }], "vanished": [7],
+                "added": [], "reload": false,
+            })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_about_letters_is_checked_and_carried_out() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let order = |uids: Value, action: Value| json!({ "folder": "INBOX", "uidValidity": 9, "uids": uids, "action": action });
+    let many: Vec<u32> = (1..=501).collect();
+    let mut odd = order(json!([1]), json!("delete"));
+    odd["all"] = json!(true);
+    for body in [
+        odd,
+        order(json!([]), json!("delete")),
+        order(json!([0]), json!("delete")),
+        order(json!(["1:*"]), json!("delete")),
+        order(json!(many), json!("delete")),
+        order(json!([1]), json!("expunge")),
+        order(json!([1]), json!({ "flags": {} })),
+        order(json!([1]), json!({ "flags": { "add": ["deleted"] } })),
+        order(
+            json!([1]),
+            json!({ "flags": { "add": ["seen"], "remove": ["seen"] } }),
+        ),
+        order(
+            json!([1]),
+            json!({ "flags": { "add": ["seen"], "set": [] } }),
+        ),
+        order(json!([1]), json!({ "move": { "to": "INBOX" } })),
+        order(json!([1]), json!({ "move": { "to": "a\r\nb" } })),
+    ] {
+        let answer = site.act(&own, &jar, &body).await;
+        assert_eq!(answer.code(), (400, "bad_request"), "{body}");
+    }
+    let bare = json!({ "folder": "Bare", "uidValidity": 9, "uids": [1], "action": "delete" });
+    let answer = site.act(&own, &jar, &bare).await;
+    assert_eq!(answer.code(), (409, "no_trash"));
+    assert!(site.server.orders.lock().unwrap().is_empty());
+    let stranger = site.act("/api/m/other", &jar, &bare).await;
+    assert_eq!(stranger.code(), (404, "not_found"));
+    let wanted = |action| Order {
+        folder: FolderName::parse("INBOX").unwrap(),
+        uid_validity: 9,
+        uids: (1..=500).collect(),
+        action,
+    };
+    for (action, meant) in [
+        (json!("delete"), Action::Delete),
+        (
+            json!({ "move": { "to": "Old" } }),
+            Action::Move(FolderName::parse("Old").unwrap()),
+        ),
+        (
+            json!({ "flags": { "add": ["seen", "forwarded"], "remove": ["flagged"] } }),
+            Action::Mark {
+                add: vec![Mark::Seen, Mark::Forwarded],
+                remove: vec![Mark::Flagged],
+            },
+        ),
+    ] {
+        *site.server.is_cut.lock().unwrap() = true;
+        let answer = site
+            .act(&own, &jar, &order(json!(many[..500]), action))
+            .await;
+        assert_eq!(answer.status, 204);
+        let orders = std::mem::take(&mut *site.server.orders.lock().unwrap());
+        assert_eq!(orders, [wanted(meant)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_are_told_until_the_session_signs_out() {
+    let site = Site::own();
+    assert_eq!(site.get("/api/events", "").await.code(), SIGNED_OUT);
+    let (jar, own) = site.enter().await;
+    let response = site.listen(&jar).await;
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let mut lines = response.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    site.server.bell.notify_one();
+    let number = own.rsplit('/').next().unwrap();
+    let event = format!("data: {{\"box\":\"{number}\",\"folder\":\"Счета\"}}\n\n");
+    assert_eq!(lines.next().await.unwrap().unwrap(), event);
+    for _ in 0..3 {
+        assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    }
+    let mut more = Vec::new();
+    for _ in 0..4 {
+        more.push(site.listen(&jar).await);
+    }
+    let refused = site.get("/api/events", &jar).await;
+    assert_eq!(refused.code(), (429, "too_many_streams"));
+    site.post("/api/sign-out", &jar).await;
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn listening_does_not_prolong_a_session_and_ends_with_it() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    let (other, _) = site.enter().await;
+    site.time.fetch_add(12 * 60 * 60 - 1, Ordering::SeqCst);
+    let mut lines = site.listen(&jar).await.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    site.time.fetch_add(1, Ordering::SeqCst);
+    let end = timeout(Duration::from_secs(26), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
+    assert_eq!(site.me(&other).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ends_while_its_events_begin_leaves_no_watch() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    *site.server.is_slow.lock().unwrap() = true;
+    let signs_out = async {
+        sleep(Duration::from_secs(1)).await;
+        site.post("/api/sign-out", &jar).await
+    };
+    let (answer, left) = tokio::join!(site.get("/api/events", &jar), signs_out);
+    assert_eq!(left.status, 204);
+    assert_eq!(answer.code(), SIGNED_OUT);
+    let asked = site.server.asked.load(Ordering::SeqCst);
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_former_password_gets_no_events_though_the_mailbox_is_watched() {
+    let site = Site::own();
+    let (former, _) = site.enter().await;
+    site.server.set("anna@example.org", &NEW);
+    let jar = site.sign_in("anna", &NEW, "").await.jar();
+    let mut lines = site.listen(&jar).await.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    let refused = site.get("/api/events", &former).await;
+    assert_eq!(refused.code(), SIGNED_OUT);
+    assert!(refused.takes_the_session());
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_stream_ends_when_its_own_password_no_longer_fits() {
+    let site = Site::own();
+    let (former, _) = site.enter().await;
+    let lines = site.listen(&former).await.into_body().into_data_stream();
+    site.server.set("anna@example.org", &NEW);
+    let jar = site.sign_in("anna", &NEW, "").await.jar();
+    let _watched = site.listen(&jar).await;
+    let rest = timeout(Duration::from_secs(301), lines.count()).await;
+    assert_eq!(rest.unwrap(), 12);
+    assert_eq!(site.me(&former).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_need_a_mail_server_that_answers_and_the_session_outlives_it() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    *site.server.is_away.lock().unwrap() = true;
+    let away = site.get("/api/events", &jar).await;
+    assert_eq!(away.code(), (503, "mail_unavailable"));
+    *site.server.is_away.lock().unwrap() = false;
+    let lines = site.listen(&jar).await.into_body().into_data_stream();
+    *site.server.is_away.lock().unwrap() = true;
+    let rest = timeout(Duration::from_secs(301), lines.count()).await;
+    assert!(rest.is_ok());
+    *site.server.is_away.lock().unwrap() = false;
+    assert_eq!(site.me(&jar).await.status, 200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signing_out_everywhere_ends_every_stream_and_the_watch() {
+    let site = Site::own();
+    let (first, _) = site.enter().await;
+    let (second, _) = site.enter().await;
+    let mut lines = site.listen(&first).await.into_body().into_data_stream();
+    assert!(lines.next().await.is_some());
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 1);
+    let left = site.post("/api/sign-out-everywhere", &second).await;
+    assert_eq!(left.status, 204);
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

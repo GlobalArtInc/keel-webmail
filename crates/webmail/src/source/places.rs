@@ -17,6 +17,23 @@ pub(crate) struct Places {
 
 pub(crate) struct Place {
     _permit: OwnedSemaphorePermit,
+    _own: Option<OwnedSemaphorePermit>,
+}
+
+impl Place {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: permit,
+            _own: None,
+        }
+    }
+
+    pub(crate) fn with(self, own: OwnedSemaphorePermit) -> Self {
+        Self {
+            _own: Some(own),
+            ..self
+        }
+    }
 }
 
 impl Places {
@@ -30,26 +47,25 @@ impl Places {
     }
 
     pub(crate) async fn for_sign_in(&self) -> Result<Place, Refusal> {
-        wait(&self.sign_ins).await
+        wait(&self.sign_ins).await.map(Place::new)
     }
 
     pub(crate) async fn for_session(&self) -> Result<Place, Refusal> {
-        wait(&self.sessions).await
+        wait(&self.sessions).await.map(Place::new)
     }
 
     pub(crate) fn for_session_now(&self) -> Option<Place> {
         let permit = self.sessions.clone().try_acquire_owned().ok()?;
-        Some(Place { _permit: permit })
+        Some(Place::new(permit))
     }
 }
 
-async fn wait(places: &Arc<Semaphore>) -> Result<Place, Refusal> {
-    let permit = timeout(WITHIN, places.clone().acquire_owned())
+pub(crate) async fn wait(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Refusal> {
+    timeout(WITHIN, places.clone().acquire_owned())
         .await
         .ok()
         .and_then(Result::ok)
-        .ok_or_else(|| Refusal::unavailable("no connection came free in time"))?;
-    Ok(Place { _permit: permit })
+        .ok_or_else(|| Refusal::unavailable("no connection came free in time"))
 }
 
 #[cfg(test)]

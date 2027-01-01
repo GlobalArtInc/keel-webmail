@@ -5,19 +5,49 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use super::wire::{Code, Failure, Folders, Letters};
+use super::wire::{Changes, Code, Failure, Folders, Letters};
 use super::{App, Shared, refused};
-use crate::connections::Ticket;
+use crate::connections::{Lease, Ticket};
 use crate::session::Session;
-use crate::source::{Cursor, Detail, Folder, FolderName, Page, Refusal};
+use crate::source::{Cursor, Detail, Difference, Folder, FolderName, Letter, Page, Refusal, Since};
 
-type Number = Result<Path<String>, PathRejection>;
+pub(super) type Number = Result<Path<String>, PathRejection>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Which {
     folder: String,
     before: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Shown {
+    folder: String,
+    uid_validity: u32,
+    since: Option<String>,
+    from: Option<u32>,
+    to: Option<u32>,
+}
+
+impl Shown {
+    fn read(self) -> Option<(FolderName, Since)> {
+        let mod_seq = match self.since {
+            Some(text) => Some(text.parse().ok()?),
+            None => None,
+        };
+        let shown = match (self.from, self.to) {
+            (None, None) => None,
+            (Some(from), Some(to)) if (1..=to).contains(&from) => Some((from, to)),
+            _ => return None,
+        };
+        let since = Since {
+            uid_validity: self.uid_validity,
+            mod_seq,
+            shown,
+        };
+        Some((FolderName::parse(&self.folder)?, since))
+    }
 }
 
 pub(super) async fn folders(
@@ -39,6 +69,18 @@ pub(super) async fn letters(
 ) -> Response {
     match one_page(&app, number, which, &headers).await {
         Ok(page) => Json(Letters::from(page)).into_response(),
+        Err(failure) => refused(failure, &headers),
+    }
+}
+
+pub(super) async fn changes(
+    State(app): State<Shared>,
+    number: Number,
+    shown: Result<Query<Shown>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    match one_difference(&app, number, shown, &headers).await {
+        Ok(difference) => Json(Changes::from(difference)).into_response(),
         Err(failure) => refused(failure, &headers),
     }
 }
@@ -72,7 +114,20 @@ async fn one_page(
     app.judged(&session.address, outcome).await
 }
 
-async fn entered(
+async fn one_difference(
+    app: &App,
+    number: Number,
+    shown: Result<Query<Shown>, QueryRejection>,
+    headers: &HeaderMap,
+) -> Result<Difference, Failure> {
+    let (session, ticket) = entered(app, number, headers).await?;
+    let shown = shown.ok().and_then(|Query(shown)| shown.read());
+    let (folder, since) = shown.ok_or(Code::BadRequest)?;
+    let outcome = difference(app, &session, ticket, &folder, since).await;
+    app.judged(&session.address, outcome).await
+}
+
+pub(super) async fn entered(
     app: &App,
     number: Number,
     headers: &HeaderMap,
@@ -106,21 +161,53 @@ async fn page(
         let mut lease = app.connections.lease(session, ticket).await?;
         let mut outcome = lease.mailbox.page(folder, before, detail).await;
         if let Ok(page) = &mut outcome
-            && let Err(refusal) = lease.mailbox.text_start(&mut page.letters).await
+            && !are_started(&mut lease, &mut page.letters).await
         {
-            tracing::warn!(
-                ?refusal,
-                "a page is shown without the starts of its letters"
-            );
             return outcome;
         }
         match app.connections.settle(lease, outcome) {
-            Some(Err(Refusal::Unreadable)) if detail == Detail::Whole => {
-                tracing::warn!("a page is read again with a bounded part of its headers");
-                detail = Detail::Bounded;
-            }
+            Some(Err(Refusal::Unreadable)) if detail == Detail::Whole => detail = bounded(),
             Some(outcome) => return outcome,
             None => {}
         }
     }
+}
+
+async fn difference(
+    app: &App,
+    session: &Session,
+    ticket: Ticket,
+    folder: &FolderName,
+    since: Since,
+) -> Result<Difference, Refusal> {
+    let mut detail = Detail::Whole;
+    loop {
+        let mut lease = app.connections.lease(session, ticket).await?;
+        let mut outcome = lease.mailbox.changes(folder, since, detail).await;
+        if let Ok(difference) = &mut outcome
+            && !are_started(&mut lease, &mut difference.added).await
+        {
+            return outcome;
+        }
+        match app.connections.settle(lease, outcome) {
+            Some(Err(Refusal::Unreadable)) if detail == Detail::Whole => detail = bounded(),
+            Some(outcome) => return outcome,
+            None => {}
+        }
+    }
+}
+
+async fn are_started(lease: &mut Lease, letters: &mut [Letter]) -> bool {
+    match lease.mailbox.text_start(letters).await {
+        Ok(()) => true,
+        Err(refusal) => {
+            tracing::warn!(?refusal, "letters are shown without their starts");
+            false
+        }
+    }
+}
+
+fn bounded() -> Detail {
+    tracing::warn!("letters are read again with a bounded part of their headers");
+    Detail::Bounded
 }

@@ -32,7 +32,9 @@
         "too_slow",
         "signed_out",
         "no_folder",
+        "no_trash",
         "folder_changed",
+        "too_many_streams",
         "internal"
       ]
     }

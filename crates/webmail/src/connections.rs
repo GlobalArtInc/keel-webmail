@@ -3,15 +3,16 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout};
 
 use crate::address::Address;
 use crate::secret::{Digest, Secret};
 use crate::session::Session;
-use crate::source::{Mailbox, Place, Places, Refusal, Source};
+use crate::source::{Mailbox, Place, Places, Refusal, Source, wait};
 
 const PER_SESSION: usize = 2;
+const PER_MAILBOX: usize = 8;
 const TURN_WITHIN: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_mins(1);
 const LONGEST: Duration = Duration::from_mins(5);
@@ -28,6 +29,19 @@ pub(crate) struct Lease {
     turn: OwnedSemaphorePermit,
 }
 
+pub(crate) struct Seat {
+    pub(crate) lost: oneshot::Receiver<()>,
+    number: u64,
+    connections: Arc<Connections>,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut state = self.connections.hold();
+        state.seated.retain(|(number, _)| *number != self.number);
+    }
+}
+
 struct Idle {
     mailbox: Box<dyn Mailbox>,
     opened: Instant,
@@ -40,9 +54,26 @@ struct Entry {
     idle: Vec<Idle>,
 }
 
+struct Own {
+    places: Arc<Semaphore>,
+    waiting: usize,
+}
+
+impl Default for Own {
+    fn default() -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(PER_MAILBOX)),
+            waiting: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: HashMap<Digest, Entry>,
+    mailboxes: HashMap<Digest, Own>,
+    seated: Vec<(u64, oneshot::Sender<()>)>,
+    seats: u64,
     waiting: usize,
     endings: u64,
 }
@@ -53,11 +84,51 @@ pub(crate) struct Connections {
     state: Mutex<State>,
 }
 
+impl State {
+    fn own(&mut self, mailbox: Digest) -> &mut Own {
+        self.mailboxes
+            .retain(|_, own| own.waiting > 0 || Arc::strong_count(&own.places) > 1);
+        self.mailboxes.entry(mailbox).or_default()
+    }
+
+    fn part_with_oldest(&mut self, is_meant: impl Fn(&Entry) -> bool) -> bool {
+        let oldest = self
+            .sessions
+            .values_mut()
+            .filter(|entry| !entry.idle.is_empty() && is_meant(entry))
+            .min_by_key(|entry| entry.idle[0].since);
+        match oldest {
+            Some(entry) => {
+                part_with(entry.idle.remove(0).mailbox);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn unseat_oldest(&mut self) {
+        if !self.seated.is_empty() {
+            let (_, lost) = self.seated.remove(0);
+            lost.send(()).ok();
+        }
+    }
+}
+
 struct Waiting<'a>(&'a Connections);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.hold().waiting -= 1;
+    }
+}
+
+struct WaitingForOwn<'a>(&'a Connections, Digest);
+
+impl Drop for WaitingForOwn<'_> {
+    fn drop(&mut self) {
+        if let Some(own) = self.0.hold().mailboxes.get_mut(&self.1) {
+            own.waiting -= 1;
+        }
     }
 }
 
@@ -81,6 +152,45 @@ impl Connections {
 
     pub(crate) async fn open(&self, session: &Session) -> Result<Box<dyn Mailbox>, Refusal> {
         let place = self.place().await?;
+        self.enter(session, place).await
+    }
+
+    pub(crate) async fn seat(self: &Arc<Self>) -> Result<(Place, Seat), Refusal> {
+        let free = {
+            let mut state = self.hold();
+            let free = self.places.for_session_now();
+            if free.is_none() && !state.part_with_oldest(|_| true) {
+                return Err(Refusal::unavailable("every connection is taken"));
+            }
+            free
+        };
+        let place = match free {
+            Some(place) => place,
+            None => self.places.for_session().await?,
+        };
+        let (sender, lost) = oneshot::channel();
+        let mut state = self.hold();
+        if state.waiting > 0 {
+            return Err(Refusal::unavailable("requests wait for a connection"));
+        }
+        state.seats += 1;
+        let number = state.seats;
+        state.seated.push((number, sender));
+        drop(state);
+        let connections = self.clone();
+        let seat = Seat {
+            lost,
+            number,
+            connections,
+        };
+        Ok((place, seat))
+    }
+
+    pub(crate) async fn enter(
+        &self,
+        session: &Session,
+        place: Place,
+    ) -> Result<Box<dyn Mailbox>, Refusal> {
         let source = &self.source;
         source
             .sign_in(&session.address, &session.password, place)
@@ -99,7 +209,12 @@ impl Connections {
             .ok_or_else(|| Refusal::unavailable("every connection of the session is busy"))?;
         let (mailbox, opened, is_reused) = match self.idle(&session.name) {
             Some(idle) => (idle.mailbox, idle.opened, true),
-            None => (self.open(session).await?, Instant::now(), false),
+            None => {
+                let own = self.own_place(session.address.digest()).await?;
+                let place = self.place().await?.with(own);
+                let mailbox = self.enter(session, place).await?;
+                (mailbox, Instant::now(), false)
+            }
         };
         Ok(Lease {
             mailbox,
@@ -117,7 +232,9 @@ impl Connections {
         outcome: Result<T, Refusal>,
     ) -> Option<Result<T, Refusal>> {
         match &outcome {
-            Ok(_) | Err(Refusal::NoFolder | Refusal::FolderChanged) => self.give_back(lease),
+            Ok(_) | Err(Refusal::NoFolder | Refusal::NoTrash | Refusal::FolderChanged) => {
+                self.give_back(lease);
+            }
             Err(Refusal::Unavailable(reason)) if lease.is_reused => {
                 tracing::debug!(reason, "a kept connection was of no use, another is taken");
                 return None;
@@ -184,8 +301,17 @@ impl Connections {
     fn give_back(&self, lease: Lease) {
         let mut state = self.hold();
         let is_kept = state.endings == lease.ticket.0 && state.waiting == 0;
-        match state.sessions.get_mut(&lease.session) {
-            Some(entry) if is_kept => entry.idle.push(Idle {
+        let State {
+            sessions,
+            mailboxes,
+            ..
+        } = &mut *state;
+        let is_wanted = |entry: &Entry| {
+            let own = mailboxes.get(&entry.mailbox);
+            own.is_some_and(|own| own.waiting > 0)
+        };
+        match sessions.get_mut(&lease.session) {
+            Some(entry) if is_kept && !is_wanted(entry) => entry.idle.push(Idle {
                 mailbox: lease.mailbox,
                 opened: lease.opened,
                 since: Instant::now(),
@@ -227,16 +353,27 @@ impl Connections {
                 return Ok(place);
             }
             state.waiting += 1;
-            let entries = state.sessions.values_mut();
-            let oldest = entries
-                .filter(|entry| !entry.idle.is_empty())
-                .min_by_key(|entry| entry.idle[0].since);
-            if let Some(entry) = oldest {
-                part_with(entry.idle.remove(0).mailbox);
+            if !state.part_with_oldest(|_| true) {
+                state.unseat_oldest();
             }
             Waiting(self)
         };
         self.places.for_session().await
+    }
+
+    async fn own_place(&self, mailbox: Digest) -> Result<OwnedSemaphorePermit, Refusal> {
+        let (places, _waiting) = {
+            let mut state = self.hold();
+            let own = state.own(mailbox);
+            let places = own.places.clone();
+            if let Ok(permit) = places.clone().try_acquire_owned() {
+                return Ok(permit);
+            }
+            own.waiting += 1;
+            state.part_with_oldest(|entry| entry.mailbox == mailbox);
+            (places, WaitingForOwn(self, mailbox))
+        };
+        wait(&places).await
     }
 
     fn hold(&self) -> MutexGuard<'_, State> {
@@ -295,10 +432,14 @@ mod tests {
     }
 
     fn session(name: u8) -> Session {
+        session_of(name, "anna@example.org")
+    }
+
+    fn session_of(name: u8, address: &str) -> Session {
         Session {
             name: Digest::of(&[name]),
             number: String::new(),
-            address: Address::parse("anna@example.org").unwrap(),
+            address: Address::parse(address).unwrap(),
             password: Secret::new("right".to_owned()),
         }
     }
@@ -384,6 +525,79 @@ mod tests {
         let ticket = connections.ticket();
         assert!(connections.lease(&session(3), ticket).await.is_err());
         assert_eq!(connections.hold().waiting, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sessions_of_a_mailbox_share_eight_connections() {
+        let (server, connections) = bench(64);
+        for name in 1..=8 {
+            used(&connections, name).await;
+            advance(Duration::from_millis(1)).await;
+        }
+        let other = session_of(100, "boris@example.org");
+        let ticket = connections.ticket();
+        let lease = connections.lease(&other, ticket).await.unwrap();
+        connections.settle(lease, Ok(()));
+        assert_eq!(server.counts().await, (9, 9));
+        used(&connections, 9).await;
+        assert_eq!(server.counts().await, (10, 9));
+        let mut busy = Vec::new();
+        for name in 2..=9 {
+            busy.push(taken(&connections, name).await);
+        }
+        assert_eq!(server.counts().await, (10, 9));
+        let refused = connections.lease(&session(1), ticket).await;
+        assert!(matches!(refused.err(), Some(Refusal::Unavailable(_))));
+        connections.lease(&other, ticket).await.unwrap();
+        connections.open(&session(1)).await.unwrap();
+        let waiting = tokio::spawn({
+            let connections = connections.clone();
+            async move { used(&connections, 1).await }
+        });
+        server.counts().await;
+        connections.settle(busy.remove(0), Ok(()));
+        waiting.await.unwrap();
+        busy.clear();
+        assert!(
+            connections
+                .hold()
+                .mailboxes
+                .values()
+                .all(|own| own.waiting == 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seat_gives_way_after_the_connections_that_rest() {
+        let (_, connections) = bench(4);
+        let is_lost = |seat: &mut Seat| seat.lost.try_recv().is_ok();
+        let (first, mut first_seat) = connections.seat().await.unwrap();
+        let (_second, mut second_seat) = connections.seat().await.unwrap();
+        used(&connections, 1).await;
+        used(&connections, 2).await;
+        assert!(!is_lost(&mut first_seat) && !is_lost(&mut second_seat));
+        let busy = taken(&connections, 2).await;
+        assert!(connections.seat().await.is_err());
+        let waiting = tokio::spawn({
+            let connections = connections.clone();
+            async move { used(&connections, 3).await }
+        });
+        yield_now().await;
+        assert!(is_lost(&mut first_seat) && !is_lost(&mut second_seat));
+        drop((first, first_seat));
+        waiting.await.unwrap();
+        let (_third, _third_seat) = connections.seat().await.unwrap();
+        drop(busy);
+        drop(second_seat);
+        assert_eq!(connections.hold().seated.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seat_is_not_taken_while_a_request_waits() {
+        let (_, connections) = bench(2);
+        used(&connections, 1).await;
+        let (seat, ()) = tokio::join!(connections.seat(), used(&connections, 2));
+        assert!(seat.is_err());
     }
 
     #[tokio::test(start_paused = true)]

@@ -60,6 +60,10 @@ seconds for each failure.
 Dovecot allows 10 connections of one mailbox from one address by default, and everyone behind the unix
 socket is one address. Set `mail_max_userip_connections` of the protocol `imap` to 50.
 
+When Dovecot cannot read the file of one letter it ends the connection, and a page with that letter
+would never open. Set `imap_fetch_failure = no-after` of the protocol `imap`: it then sends the other
+letters and says that one failed.
+
 Dovecot should ask only about its mailboxes. Debian includes `auth-system.conf.ext`, so PAM is asked
 first about every address. That slows each sign-in by one to two seconds and takes a refused one past
 the 3 seconds that hide its reason.
@@ -76,6 +80,9 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits, at most once in `recheck_seconds` |
 | `GET m/{box}/folders` | none | `200` with `Folders` |
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
+| `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
+| `POST m/{box}/letters/act` | `Act` | `204` |
+| `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
 
@@ -86,7 +93,11 @@ Every failure is a `Failure` with a `code`.
   on the password. It counts as no failed attempt and ends no session.
 - `too_slow`: the request took longer than 30 seconds.
 - `no_folder`: there is no such folder, or it cannot be opened.
-- `folder_changed`: `before` belongs to a folder that was made anew since. Start from its end again.
+- `no_trash`: there is no folder for deleted letters, so nothing was deleted.
+- `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
+  its end again.
+- `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
+  256, or half of `http_connections` when that is less.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -110,6 +121,20 @@ after it, and is `null` on the last one. It names a letter, not a position, so l
 go in between neither repeat nor hide another one. `highestModSeq` is a string, since it may not fit
 the numbers of a browser. It is never ahead of the letters beside it.
 
+`changes` tells what happened to a page since it was read. `since` is the `highestModSeq` of the last
+answer, `from` and `to` the smallest and the largest `uid` the browser shows; an empty folder is asked
+about without them. `changed` and `vanished` are about the letters between them, `added` are the whole
+letters after `to`, the newest first. `reload: true` comes with empty lists and means that the folder
+has to be read again: the mail server keeps no numbers of changes, over 50 letters are new, or over
+1000 changed or went. An answer may tell something the browser knows already, and never leaves out a
+change.
+
+`act` does one thing to up to 500 letters of a folder: sets and removes flags, moves them, or deletes
+them. Deleting moves to the folder with the role `trash`, and in that folder it removes the letters for
+good. Nothing is done when `uidValidity` is not that of the folder, and letters that are gone already
+are passed over, so the same request may be sent again. When it breaks off in the middle, a part of the
+letters may be done: ask for the changes and repeat.
+
 `subject`, `name` and `address` are text of up to 1000 characters. `subject` and `name` are decoded
 from RFC 2047, and what cannot be decoded is shown as U+FFFD. `address` is never decoded: an encoded
 word in it is shown as it came. Marks that turn the direction of text are left out everywhere, and
@@ -117,12 +142,35 @@ invisible ones out of `address` too. `to` names 20 people at most. `start` is up
 first 1024 bytes of the text, and of HTML only the words. All of them are words of a stranger: text,
 never markup.
 
-An answer of the mail server over 2 MiB, or one that is not understood, breaks the connection. A page
-is then read once more by parts whose length is bounded in advance: of `From`, `To` and `Subject` only
-the first 8 KiB of each. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
+An answer of the mail server over 512 KiB, or 2 MiB for the list of folders and for the news of the
+open one, and one that is not understood break the connection. A page is then read once more by parts whose length is bounded in
+advance: of `From`, `To` and `Subject` only the first 8 KiB of each. The same happens when the mail
+server could not read one of the letters. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
 shown as far as it goes, and an address that the cut may have shortened is left out. A letter without
 readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
 the others nor the next page.
+
+## Events
+
+`events` is a stream of server-sent events without names and ids. An event with a `folder` says that
+something happened in it, and nothing about what: ask `changes` for the folder that is open, and
+`folders` for the counts. Events of one folder are put together, at most one in a second.
+
+`poll: true` says that nobody watches the mailbox for now. Ask by yourself, once a minute for example,
+until an event with a `folder` comes: it is sent as soon as the mailbox is watched again. Then ask once
+more, since what happened in between was not told.
+
+Open the stream first and read the folders after that, so nothing falls in between. When it ends, open
+it again, and do the same. An answer `signed_out` means the session is over.
+
+The password of the session that listens is asked about as `GET me` does it, before the stream begins
+and every 5 minutes while it is open. When it no longer fits, every session of the mailbox ends and the
+stream with them; when the mail server is away, the answer is `mail_unavailable` and an open stream ends.
+
+Listening does not prolong a session. The stream ends when the session is signed out or ended, and
+within 25 seconds after its time is over. Every 25 seconds a comment is sent, so the server in front
+must not close a silent answer sooner than that, and must not hold back or compress the stream; for
+nginx the header `X-Accel-Buffering: no` is set.
 
 ## Connections
 
@@ -131,10 +179,20 @@ among 100 000 letters. Opening a folder anew is slower in a Maildir: to read the
 looks through the whole directory, which took 0.5 to 1 second for 100 000 letters in CI. The same
 happens once after the directory changed.
 
-A session has up to two connections to the mail server, and they are used again. One is closed after a
+A session has up to two connections to the mail server, and all sessions of a mailbox together up to
+eight; a check of the password is not counted among them. They are used again. One is closed after a
 minute of rest, when its session is signed out, when every session of the mailbox ends, and when the
 mail server refuses the password. When `mail_connections` are taken, the one that rests longest is
-closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`.
+closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`. The
+same goes for the eight of a mailbox, among its own connections.
+
+While somebody listens to `events`, one more connection watches the mailbox, however many sessions and
+pages there are. It goes a minute after the last of them, or at once when the last one signs out. Dovecot
+tells it about all personal folders (`NOTIFY`); a mail server without that is watched in the inbox only.
+It is renewed every 5 minutes, and what happened meanwhile is told after it. When the mail server is
+away, it is tried again after a second, then ever less often, up to once a minute. Watches take the
+connections that requests leave: when `mail_connections` are taken, the connections at rest are closed
+first, then the oldest watch, and its listeners are told to ask by themselves.
 
 Dovecot does not close the connections of a mailbox when its password changes or it is suspended. `GET
 me` is content with a connection that still answers, so no connection is used for longer than 5

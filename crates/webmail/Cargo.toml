@@ -16,6 +16,7 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 encodify = { workspace = true }
+futures-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 log = { workspace = true }

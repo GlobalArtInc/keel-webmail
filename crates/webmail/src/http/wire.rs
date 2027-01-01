@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use axum::Json;
@@ -9,7 +10,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::secret::Secret;
-use crate::source::{Folder, Letter, Page};
+use crate::source::{Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Order, Page};
+
+const LETTERS_MAX: usize = 500;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -57,6 +60,103 @@ impl From<Page> for Letters {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Changes {
+    uid_validity: u32,
+    highest_mod_seq: Option<String>,
+    total: u32,
+    changed: Vec<Flagged>,
+    vanished: Vec<u32>,
+    added: Vec<Letter>,
+    reload: bool,
+}
+
+impl From<Difference> for Changes {
+    fn from(difference: Difference) -> Self {
+        Self {
+            uid_validity: difference.uid_validity,
+            highest_mod_seq: difference.highest_mod_seq.map(|number| number.to_string()),
+            total: difference.total,
+            changed: difference.changed,
+            vanished: difference.vanished,
+            added: difference.added,
+            reload: difference.reload,
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Event {
+    Folder {
+        #[serde(rename = "box")]
+        number: String,
+        folder: String,
+    },
+    Poll {
+        #[serde(rename = "box")]
+        number: String,
+        poll: bool,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Act {
+    folder: String,
+    uid_validity: u32,
+    #[schemars(length(min = 1, max = 500))]
+    uids: Vec<NonZeroU32>,
+    action: Deed,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Deed {
+    Flags(Marks),
+    Move(Target),
+    Delete,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Marks {
+    #[serde(default)]
+    add: Vec<Mark>,
+    #[serde(default)]
+    remove: Vec<Mark>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    to: String,
+}
+
+impl Act {
+    pub(crate) fn order(self) -> Option<Order> {
+        let folder = FolderName::parse(&self.folder)?;
+        let action = match self.action {
+            Deed::Flags(Marks { add, remove }) => {
+                let is_something = !add.is_empty() || !remove.is_empty();
+                let is_clear = !add.iter().any(|mark| remove.contains(mark));
+                (is_something && is_clear).then_some(Action::Mark { add, remove })?
+            }
+            Deed::Move(Target { to }) => {
+                Action::Move(FolderName::parse(&to).filter(|to| *to != folder)?)
+            }
+            Deed::Delete => Action::Delete,
+        };
+        (1..=LETTERS_MAX).contains(&self.uids.len()).then(|| Order {
+            folder,
+            uid_validity: self.uid_validity,
+            uids: self.uids.into_iter().map(NonZeroU32::get).collect(),
+            action,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
@@ -70,7 +170,9 @@ pub(crate) enum Code {
     TooSlow,
     SignedOut,
     NoFolder,
+    NoTrash,
     FolderChanged,
+    TooManyStreams,
     Internal,
 }
 
@@ -99,10 +201,10 @@ impl Failure {
             Code::BadRequest => StatusCode::BAD_REQUEST,
             Code::WrongOrigin => StatusCode::FORBIDDEN,
             Code::NotFound | Code::NoFolder => StatusCode::NOT_FOUND,
-            Code::FolderChanged => StatusCode::CONFLICT,
+            Code::FolderChanged | Code::NoTrash => StatusCode::CONFLICT,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
-            Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            Code::TooManyAttempts | Code::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
             Code::MailUnavailable | Code::TooSlow => StatusCode::SERVICE_UNAVAILABLE,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }

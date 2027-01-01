@@ -8,12 +8,14 @@ pub mod contracts;
 pub mod fuzzing;
 mod guard;
 mod http;
+mod queue;
 mod secret;
 mod serve;
 mod session;
 mod socket;
 mod source;
 mod store;
+mod watches;
 
 const _: () = assert!((log::STATIC_MAX_LEVEL as usize) < (log::LevelFilter::Trace as usize));
 

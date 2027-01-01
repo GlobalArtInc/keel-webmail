@@ -17,6 +17,7 @@ SIGNED_OUT='{"code":"signed_out"}'
 AWAY='{"code":"mail_unavailable"}'
 READER=reader@example.org
 PID=
+LISTENER=
 broken=0
 
 same() {
@@ -105,12 +106,65 @@ letters() {
   ask "$name" "m/$box/letters" "$reader" -G --data-urlencode "folder=$folder" ${before:+--data-urlencode "before=$before"}
 }
 
+changes() {
+  local name=$1 folder=$2 since=$3 shown=${4:-}
+  ask "$name" "m/$box/letters/changes" "$reader" -G --data-urlencode "folder=$folder" \
+    --data "uidValidity=$validity&since=$since${shown:+&from=${shown%:*}&to=${shown#*:}}"
+}
+
+act() {
+  local name=$1 folder=$2 uids=$3 action=$4
+  change "$name" "m/$box/letters/act" "$reader" -H 'Content-Type: application/json' --data "$(
+    jq -cn --arg folder "$folder" --argjson uidValidity "$validity" --argjson uids "$uids" --argjson action "$action" '$ARGS.named'
+  )"
+}
+
+held() {
+  doveadm search -u "$READER" mailbox "$@" | awk '{ print $2 }' | paste -sd' '
+}
+
+deliver() {
+  printf 'From: Clara <clara@example.org>\r\nSubject: %s\r\n\r\nfresh\r\n' "$2" | doveadm save -u "$READER" -m "$1"
+}
+
 uids() {
   jq -r '.letters[].uid' "$WORK/$1.body"
 }
 
 field() {
   jq -r "$2" "$WORK/$1.body"
+}
+
+listen() {
+  local name=$1 jar=$2
+  : >"$WORK/$name.events"
+  curl -sN --max-time 200 --unix-socket "$SOCKET" -H 'X-Real-IP: 192.0.2.10' -H "Cookie: $jar" \
+    -o "$WORK/$name.events" "http://$PANEL/webmail/api/events" &
+  LISTENER=$!
+}
+
+heard() {
+  local name=$1 event=$2 seconds=$3
+  for _ in $(seq $((seconds * 10))); do
+    if grep -qF -- "$event" "$WORK/$name.events"; then
+      echo heard
+      return
+    fi
+    sleep 0.1
+  done
+  echo "not heard: $(tail -c 200 "$WORK/$name.events" | tr '\n' ' ')"
+}
+
+over_within() {
+  local pid=$1 seconds=$2
+  for _ in $(seq $((seconds * 10))); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo over
+      return
+    fi
+    sleep 0.1
+  done
+  echo open
 }
 
 connections() {
@@ -198,7 +252,7 @@ same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 20
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
 
 mailbox "$READER" "$RIGHT"
-doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Big
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Live Desk Big
 seed "" 1 120
 same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
 reader=$(jar reader)
@@ -299,6 +353,67 @@ same "the page after them opens" \
   "$(letters novel_next Novel "$(field novel .next)") $(field novel_next '.letters | length')" "200 10"
 echo "     they took: $(cat "$WORK/crowd.time") and $(cat "$WORK/novel.time")"
 
+seed .Damaged 1 60
+chown root:root "/var/vmail/$READER/Maildir/.Damaged/cur/1700000040.M40.stand:2,"
+chmod 0600 "/var/vmail/$READER/Maildir/.Damaged/cur/1700000040.M40.stand:2,"
+same "a letter whose file cannot be read is shown among the others" \
+  "$(letters damaged Damaged) $(field damaged '[(.letters | length), (.letters[19, 20, 21] | "\(.uid) \(.subject)")] | join("|")')" \
+  "200 50|41 Letter 41|40 |39 Letter 39"
+same "the page after it opens too" \
+  "$(letters damaged_next Damaged "$(field damaged .next)") $(field damaged_next '.letters | length')" "200 10"
+
+seed .Live 1 10
+letters live Live >/dev/null
+validity=$(field live .uidValidity)
+since=$(field live .highestModSeq)
+NEWS='[(.changed[] | "\(.uid) \(.flags | sort | join(" "))"), "-", .vanished[], "+", (.added[] | "\(.uid) \(.subject)"), .total, .reload] | join("|")'
+same "a folder nothing happened in has no changes" \
+  "$(changes calm Live "$since" 1:10) $(field calm "$NEWS")" "200 -|+|10|false"
+doveadm flags add -u "$READER" '\Flagged' mailbox Live uid 3
+doveadm expunge -u "$READER" mailbox Live uid 5
+deliver Live "Letter 11"
+same "a flag, a letter that went and one that came are told" \
+  "$(changes live Live "$since" 1:10) $(field live "$NEWS")" "200 3 flagged seen|-|5|+|11 Letter 11|10|false"
+since=$(field live .highestModSeq)
+same "they are told once" "$(changes live Live "$since" 1:11) $(field live "$NEWS")" "200 -|+|10|false"
+seed .Live 100 160
+same "more than fifty new letters mean reading again" \
+  "$(changes live Live "$since" 1:11) $(field live "$NEWS")" "200 -|+|71|true"
+
+seed .Desk 1 8
+letters desk Desk >/dev/null
+validity=$(field desk .uidValidity)
+same "flags are set and removed" \
+  "$(act act Desk '[1, 2, 4]' '{"flags": {"add": ["flagged", "answered", "forwarded"], "remove": ["seen"]}}') $(
+    held Desk FLAGGED ANSWERED KEYWORD "\$Forwarded" UNSEEN)" "204 1 2 4"
+same "letters are moved, and a repeat does no harm" \
+  "$(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(
+    held Desk ALL) $(held Archive ALL)" "204 204 1 2 5 6 7 8 1 2"
+same "a folder that is not there takes no letters" \
+  "$(act act Desk '[5]' '{"move": {"to": "Nowhere"}}') $(body act) $(held Desk ALL)" '404 {"code":"no_folder"} 1 2 5 6 7 8'
+validity=$((validity - 1))
+for action in '"delete"' '{"move": {"to": "Archive"}}' '{"flags": {"add": ["seen"]}}'; do
+  same "nothing is done by the numbers of a former folder" \
+    "$(act act Desk '[1, 2]' "$action") $(body act) $(held Desk ALL) $(held Desk SEEN)" \
+    '409 {"code":"folder_changed"} 1 2 5 6 7 8 5 7'
+done
+letters inbox INBOX >/dev/null
+validity=$(field inbox .uidValidity)
+same "deleting moves from the inbox to the trash" \
+  "$(act act INBOX '[1, 2, 3]' '"delete"') $(held INBOX UID 1:4) $(held Trash ALL)" "204 4 1 2 3"
+letters trash Trash >/dev/null
+validity=$(field trash .uidValidity)
+doveadm flags add -u "$READER" '\Deleted' mailbox Trash uid 2
+same "deleting in the trash removes these letters and no others" \
+  "$(act act Trash '[1]' '"delete"') $(act act Trash '[1]' '"delete"') $(held Trash ALL)" "204 204 2 3"
+doveadm mailbox rename -u "$READER" Trash Bin
+validity=$(field inbox .uidValidity)
+same "without a trash nothing is deleted" \
+  "$(act act INBOX '[4]' '"delete"') $(body act) $(held INBOX UID 1:4)" '409 {"code":"no_trash"} 4'
+doveadm mailbox rename -u "$READER" Bin Trash
+since=$(field inbox .highestModSeq)
+same "what was done is told as a change" "$(changes acted INBOX "$since" 1:121) $(field acted '.vanished | join(" ")')" "200 1 2 3"
+
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
 validity=$(field cold .uidValidity)
@@ -319,10 +434,44 @@ same "the mail server closed the connection" "$(connections)" 0
 same "a connection the mail server closed is replaced" "$(letters kicked INBOX)" 200
 same "another session does not open this mailbox" \
   "$(ask stranger "m/$box/folders" "$(jar odd)") $(body stranger)" '404 {"code":"not_found"}'
+doveadm kick "$READER" >/dev/null
+sleep 1
+same "a second browser of the reader signs in" "$(sign_in second "$READER" "$RIGHT")" 200
+second=$(jar second)
+since=$SECONDS
+listen first "$reader"
+first_listener=$LISTENER
+listen second "$second"
+second_listener=$LISTENER
+sleep 2
+same "two sessions of a mailbox hold one watch" \
+  "$(connections) $(doveadm who -1 "$READER" 2>/dev/null | grep -c "^$READER")" "1 1"
+deliver INBOX "Letter of news"
+same "a new letter is told within two seconds" "$(heard first '"folder":"INBOX"}' 2) $(heard second '"folder":"INBOX"}' 1)" \
+  "heard heard"
+before=$(wc -l <"$WORK/first.events")
+doveadm flags add -u "$READER" '\Flagged' mailbox Work.Plans all
+sleep 2
+same "a folder nothing changed in is not told" "$(tail -n "+$((before + 1))" "$WORK/first.events" | grep -c data)" 0
+doveadm flags add -u "$READER" '\Answered' mailbox Live uid 1
+same "a flag in another folder is told" "$(heard first '"folder":"Live"}' 2)" heard
+deliver Счета "Letter of news"
+same "the name of the folder is the one of the list" "$(heard first '"folder":"Счета"}' 2)" heard
+deliver 'R&D "x" \y' "Letter of news"
+same "whatever letters it has" "$(heard first '"folder":"R&D \"x\" \\y"}' 2)" heard
+same "an event names a mailbox and a folder, nothing else" \
+  "$(sed -n 's/^data: //p' "$WORK/first.events" | jq -r --arg box "$box" 'select(.box != $box or (keys != ["box", "folder"]))' | wc -l)" 0
+while [ $((SECONDS - since)) -lt 35 ]; do sleep 1; done
+deliver Archive "Letter of news"
+same "the stream outlives the time of a request" "$(heard first '"folder":"Archive"}' 2)" heard
+same "and beats" "$([ "$(grep -c '^:' "$WORK/first.events")" -ge 2 ] && echo yes)" yes
+same "one of the two signs out" "$(change out sign-out "$second")" 204
+same "its stream ends, the other goes on" "$(over_within "$second_listener" 2) $(over_within "$first_listener" 1)" "over open"
 same "the reader signs out" "$(change out sign-out "$reader")" 204
+same "the last stream ends" "$(over_within "$first_listener" 2)" over
 sleep 1
 same "no connection is left after it" "$(connections)" 0
-for hidden in "Letter 1" Привет "The text" Счета boris@ clara@; do
+for hidden in "Letter 1" Привет "The text" Счета Archive Desk boris@ clara@; do
   same "nothing of the letters is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done
 
@@ -354,7 +503,11 @@ for hidden in "$RIGHT" "$CHANGED" naïve "$secret"; do
   same "nothing secret is in the journal or the state" \
     "$(grep -rFl -- "$hidden" "$JOURNAL" "$STATE" | wc -l)" 0
 done
+listen last "$(jar odd)"
+sleep 1
 ended=0
+since=$SECONDS
 stop || ended=$?
 same "the program ends when it is told to" "$ended" 0
+same "an open stream does not hold it" "$([ $((SECONDS - since)) -le 2 ] && echo yes) $(over_within "$LISTENER" 1)" "yes over"
 exit "$broken"

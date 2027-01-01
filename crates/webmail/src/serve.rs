@@ -18,9 +18,11 @@ use crate::http::{App, listen, router};
 use crate::session::{Sessions, system_clock};
 use crate::socket;
 use crate::source::Imap;
+use crate::watches::Watches;
 
 const SWEEP_EVERY: Duration = Duration::from_mins(10);
 const PART_EVERY: Duration = Duration::from_secs(5);
+const STREAMS: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -81,7 +83,14 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     let source = Arc::new(Imap::new(config.imap_socket));
     let connections = Arc::new(Connections::new(source, config.limits.mail_connections));
     let fresh_for = Duration::from_secs(config.limits.recheck_seconds.get().into());
-    let checks = Checks::new(connections.clone(), fresh_for);
+    let checks = Arc::new(Checks::new(connections.clone(), fresh_for));
+    let streams = (config.limits.http_connections.get() / 2).clamp(1, STREAMS);
+    let watches = Arc::new(Watches::new(
+        connections.clone(),
+        sessions.clone(),
+        checks.clone(),
+        streams,
+    ));
     let app = App::new(
         config.base_path,
         connections.clone(),
@@ -89,15 +98,19 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         sessions.clone(),
         browsers.clone(),
         guard,
+        watches.clone(),
     );
     let sweeper = tokio::spawn(sweep(sessions, browsers));
-    let parter = tokio::spawn(part_with_idle(connections));
+    let parter = tokio::spawn(part_with_idle(connections, watches.clone()));
     tracing::info!(socket = %config.socket.display(), "listening");
     let served = listen(
         listener,
         router(app),
         config.limits.http_connections,
-        either(&mut terminate, &mut interrupt),
+        async {
+            either(&mut terminate, &mut interrupt).await;
+            watches.stop();
+        },
     );
     let served = served.await;
     sweeper.abort();
@@ -156,12 +169,13 @@ async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>) {
     }
 }
 
-async fn part_with_idle(connections: Arc<Connections>) {
+async fn part_with_idle(connections: Arc<Connections>, watches: Arc<Watches>) {
     let mut turns = interval(PART_EVERY);
     turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         turns.tick().await;
         connections.sweep();
+        watches.sweep();
     }
 }
 

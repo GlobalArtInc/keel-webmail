@@ -7,7 +7,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
 use crate::secret::Secret;
@@ -16,7 +16,7 @@ pub(crate) use folder::FolderName;
 pub(crate) use imap::Imap;
 #[cfg(fuzzing)]
 pub(crate) use imap::quoted;
-pub(crate) use places::{Place, Places};
+pub(crate) use places::{Place, Places, wait};
 pub(crate) use text::TextPart;
 
 pub(crate) const PAGE: u32 = 50;
@@ -25,6 +25,7 @@ pub(crate) const PAGE: u32 = 50;
 pub(crate) enum Refusal {
     Denied,
     NoFolder,
+    NoTrash,
     FolderChanged,
     Unreadable,
     Unavailable(String),
@@ -126,10 +127,61 @@ pub(crate) struct Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Since {
+    pub(crate) uid_validity: u32,
+    pub(crate) mod_seq: Option<u64>,
+    pub(crate) shown: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Flagged {
+    pub(crate) uid: u32,
+    pub(crate) flags: Vec<Flag>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Difference {
+    pub(crate) uid_validity: u32,
+    pub(crate) highest_mod_seq: Option<u64>,
+    pub(crate) total: u32,
+    pub(crate) changed: Vec<Flagged>,
+    pub(crate) vanished: Vec<u32>,
+    pub(crate) added: Vec<Letter>,
+    pub(crate) reload: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mark {
+    Seen,
+    Flagged,
+    Answered,
+    Forwarded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Mark { add: Vec<Mark>, remove: Vec<Mark> },
+    Move(FolderName),
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Order {
+    pub(crate) folder: FolderName,
+    pub(crate) uid_validity: u32,
+    pub(crate) uids: Vec<u32>,
+    pub(crate) action: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail {
     Whole,
     Bounded,
 }
+
+pub(crate) type Tell<'a> = &'a mut (dyn FnMut(FolderName, Option<u64>) + Send);
 
 #[async_trait]
 pub(crate) trait Source: Send + Sync {
@@ -154,17 +206,33 @@ pub(crate) trait Mailbox: Send {
         detail: Detail,
     ) -> Result<Page, Refusal>;
 
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal>;
+
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal>;
+
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal>;
+
+    async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal>;
+
+    async fn news(&mut self, tell: Tell<'_>) -> Refusal;
 
     async fn sign_out(self: Box<Self>);
 }
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::broadcast;
 
     use super::*;
+    use crate::secret::testing::RIGHT;
 
     pub(crate) struct Counted {
         open: Arc<AtomicUsize>,
@@ -206,8 +274,141 @@ pub(crate) mod testing {
             Err(Refusal::NoFolder)
         }
 
+        async fn changes(
+            &mut self,
+            _: &FolderName,
+            _: Since,
+            _: Detail,
+        ) -> Result<Difference, Refusal> {
+            Err(Refusal::NoFolder)
+        }
+
         async fn text_start(&mut self, _: &mut [Letter]) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        async fn act(&mut self, _: &Order) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn watch(&mut self, _: Tell<'_>) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn news(&mut self, _: Tell<'_>) -> Refusal {
+            Refusal::unavailable("nothing is watched")
+        }
+
+        async fn sign_out(self: Box<Self>) {}
+    }
+
+    pub(crate) struct Post {
+        pub(crate) password: Mutex<String>,
+        pub(crate) is_away: AtomicUsize,
+        pub(crate) standing: AtomicU64,
+        pub(crate) signed_in: AtomicUsize,
+        pub(crate) open: Arc<AtomicUsize>,
+        bell: broadcast::Sender<Option<FolderName>>,
+    }
+
+    impl Default for Post {
+        fn default() -> Self {
+            Self {
+                password: Mutex::new(RIGHT.clone()),
+                is_away: AtomicUsize::default(),
+                standing: AtomicU64::default(),
+                signed_in: AtomicUsize::default(),
+                open: Arc::default(),
+                bell: broadcast::channel(16).0,
+            }
+        }
+    }
+
+    impl Post {
+        pub(crate) fn ring(&self, folder: &str) {
+            self.bell.send(FolderName::parse(folder)).unwrap();
+        }
+
+        pub(crate) fn cut(&self) {
+            self.bell.send(None).unwrap();
+        }
+    }
+
+    struct Watched {
+        counted: Counted,
+        standing: u64,
+        bell: broadcast::Receiver<Option<FolderName>>,
+    }
+
+    #[async_trait]
+    impl Source for Post {
+        async fn sign_in(
+            &self,
+            _: &Address,
+            password: &Secret,
+            place: Place,
+        ) -> Result<Box<dyn Mailbox>, Refusal> {
+            self.signed_in.fetch_add(1, Ordering::SeqCst);
+            if self.is_away.load(Ordering::SeqCst) > 0 {
+                return Err(Refusal::unavailable("away"));
+            }
+            if password.reveal() != self.password.lock().unwrap().as_str() {
+                return Err(Refusal::Denied);
+            }
+            Ok(Box::new(Watched {
+                counted: Counted::new(self.open.clone(), place),
+                standing: self.standing.load(Ordering::SeqCst),
+                bell: self.bell.subscribe(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl Mailbox for Watched {
+        async fn answers(&mut self) -> Result<(), Refusal> {
+            self.counted.answers().await
+        }
+
+        async fn folders(&mut self) -> Result<Vec<Folder>, Refusal> {
+            self.counted.folders().await
+        }
+
+        async fn page(
+            &mut self,
+            folder: &FolderName,
+            before: Option<Cursor>,
+            detail: Detail,
+        ) -> Result<Page, Refusal> {
+            self.counted.page(folder, before, detail).await
+        }
+
+        async fn changes(
+            &mut self,
+            folder: &FolderName,
+            since: Since,
+            detail: Detail,
+        ) -> Result<Difference, Refusal> {
+            self.counted.changes(folder, since, detail).await
+        }
+
+        async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
+            self.counted.text_start(letters).await
+        }
+
+        async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
+            self.counted.act(order).await
+        }
+
+        async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal> {
+            standings(FolderName::inbox(), Some(self.standing));
+            Ok(())
+        }
+
+        async fn news(&mut self, tell: Tell<'_>) -> Refusal {
+            while let Ok(Some(folder)) = self.bell.recv().await {
+                tell(folder, None);
+            }
+            Refusal::unavailable("cut")
         }
 
         async fn sign_out(self: Box<Self>) {}

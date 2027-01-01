@@ -102,6 +102,15 @@ fn revealed_if_any<S: Serializer>(secret: &Option<Secret>, out: S) -> Result<S::
 }
 
 impl Content {
+    fn session(self, name: Digest) -> Option<Session> {
+        Address::parse(&self.address).map(|address| Session {
+            name,
+            number: self.number,
+            address,
+            password: self.password,
+        })
+    }
+
     fn expires(&self) -> u64 {
         let idle = if self.remember { IDLE_REMEMBERED } else { IDLE };
         (self.seen + idle).min(self.created + LONGEST)
@@ -181,31 +190,43 @@ impl Sessions {
     }
 
     pub(crate) fn resume(&self, key: &Key) -> io::Result<Option<Session>> {
+        let Some(mut content) = self.content(key)? else {
+            return Ok(None);
+        };
+        let now = (self.clock)();
+        if now.saturating_sub(content.seen) >= MINUTE {
+            content.seen = now;
+            if !self.store.replace(&key.name(), &content.seal(key)?)? {
+                return Ok(None);
+            }
+        }
+        Ok(content.session(key.name()))
+    }
+
+    pub(crate) fn look(&self, key: &Key) -> io::Result<Option<Session>> {
+        let content = self.content(key)?;
+        Ok(content.and_then(|content| content.session(key.name())))
+    }
+
+    pub(crate) fn lasts(&self, name: &Digest) -> io::Result<bool> {
+        let record = self.store.get(name)?;
+        Ok(record.is_some_and(|record| record.expires > (self.clock)()))
+    }
+
+    fn content(&self, key: &Key) -> io::Result<Option<Content>> {
         let name = key.name();
         let Some(record) = self.store.get(&name)? else {
             return Ok(None);
         };
-        let Some(mut content) = Content::open(key, &record) else {
+        let Some(content) = Content::open(key, &record) else {
             tracing::warn!("a session did not open with the key of its browser");
             return Ok(None);
         };
-        let now = (self.clock)();
-        if record.expires <= now {
+        if record.expires <= (self.clock)() {
             self.store.remove(&name)?;
             return Ok(None);
         }
-        if now.saturating_sub(content.seen) >= MINUTE {
-            content.seen = now;
-            if !self.store.replace(&name, &content.seal(key)?)? {
-                return Ok(None);
-            }
-        }
-        Ok(Address::parse(&content.address).map(|address| Session {
-            name,
-            number: content.number,
-            address,
-            password: content.password,
-        }))
+        Ok(Some(content))
     }
 
     pub(crate) fn end(&self, key: &Key) -> io::Result<bool> {
@@ -323,6 +344,19 @@ mod tests {
         bench.pass(IDLE);
         assert!(!bench.is_open(&key));
         assert!(!bench.file(&key).exists());
+    }
+
+    #[test]
+    fn looking_at_a_session_does_not_prolong_it() {
+        let bench = Bench::new();
+        let key = bench.begin("anna@example.org", false);
+        let name = key.name();
+        bench.pass(IDLE - 1);
+        assert!(bench.sessions.look(&key).unwrap().is_some());
+        assert!(bench.sessions.lasts(&name).unwrap());
+        bench.pass(1);
+        assert!(!bench.sessions.lasts(&name).unwrap());
+        assert!(bench.sessions.look(&key).unwrap().is_none());
     }
 
     #[test]
