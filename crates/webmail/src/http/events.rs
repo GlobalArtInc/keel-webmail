@@ -44,6 +44,17 @@ async fn opened(app: &Shared, headers: &HeaderMap) -> Result<Response, Failure> 
     let checked = Instant::now();
     let reading = app.watches.subscribe(session);
     let mut reading = reading.ok_or(Code::TooManyStreams)?;
+    let (watches, name) = (app.watches.clone(), reading.session.name);
+    let lasts = app.stored(move |sessions, _| {
+        let lasts = sessions.lasts(&name)?;
+        if !lasts {
+            watches.close(&name);
+        }
+        Ok(lasts)
+    });
+    if !lasts.await? {
+        return Err(Code::SignedOut.into());
+    }
     reading.begin().await;
     let mut beat = interval(BEAT);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);

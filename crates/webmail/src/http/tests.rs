@@ -28,6 +28,7 @@ struct Server {
     passwords: Mutex<HashMap<String, String>>,
     is_away: Mutex<bool>,
     is_stuck: Mutex<bool>,
+    is_slow: Mutex<bool>,
     is_cut: Mutex<bool>,
     asked: AtomicUsize,
     open: AtomicUsize,
@@ -204,6 +205,10 @@ impl Source for Door {
         let is_stuck = *self.0.is_stuck.lock().unwrap();
         if is_stuck {
             sleep(Duration::from_secs(600)).await;
+        }
+        let is_slow = *self.0.is_slow.lock().unwrap();
+        if is_slow {
+            sleep(Duration::from_secs(2)).await;
         }
         if *self.0.is_away.lock().unwrap() {
             return Err(Refusal::Unavailable("away".to_owned()));
@@ -908,6 +913,24 @@ async fn listening_does_not_prolong_a_session_and_ends_with_it() {
     assert!(end.unwrap().is_none());
     assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
     assert_eq!(site.me(&other).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ends_while_its_events_begin_leaves_no_watch() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    *site.server.is_slow.lock().unwrap() = true;
+    let signs_out = async {
+        sleep(Duration::from_secs(1)).await;
+        site.post("/api/sign-out", &jar).await
+    };
+    let (answer, left) = tokio::join!(site.get("/api/events", &jar), signs_out);
+    assert_eq!(left.status, 204);
+    assert_eq!(answer.code(), SIGNED_OUT);
+    let asked = site.server.asked.load(Ordering::SeqCst);
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]
