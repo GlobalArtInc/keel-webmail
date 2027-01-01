@@ -457,22 +457,10 @@ doveadm flags add -u "$READER" '\Answered' mailbox Live uid 1
 same "a flag in another folder is told" "$(heard first '"folder":"Live"}' 2)" heard
 deliver Счета "Letter of news"
 same "the name of the folder is the one of the list" "$(heard first '"folder":"Счета"}' 2)" heard
+deliver 'R&D "x" \y' "Letter of news"
+same "whatever letters it has" "$(heard first '"folder":"R&D \"x\" \\y"}' 2)" heard
 same "an event names a mailbox and a folder, nothing else" \
   "$(sed -n 's/^data: //p' "$WORK/first.events" | jq -r --arg box "$box" 'select(.box != $box or (keys != ["box", "folder"]))' | wc -l)" 0
-doveadm mailbox create -u "$READER" Отчёты
-doveadm mailbox create -u "$READER" Again
-doveadm mailbox delete -u "$READER" Again
-doveadm mailbox create -u "$READER" Again
-(
-  printf 'a ENABLE QRESYNC\r\nb NOTIFY SET STATUS (personal (MessageNew MessageExpunge FlagChange))\r\nc IDLE\r\n'
-  sleep 22
-) | /usr/lib/dovecot/imap -u "$READER" >"$WORK/raw" 2>&1 &
-for debug in Отчёты Again Счета; do
-  sleep 3
-  deliver "$debug" debug
-  echo "DEBUG $debug $(heard first "\"folder\":\"$debug\"}" 3)"
-done
-grep -a NOTIFY -A100 "$WORK/raw" | sed 's/^/DEBUG raw /' || sed 's/^/DEBUG all /' "$WORK/raw"
 while [ $((SECONDS - since)) -lt 35 ]; do sleep 1; done
 deliver Archive "Letter of news"
 same "the stream outlives the time of a request" "$(heard first '"folder":"Archive"}' 2)" heard

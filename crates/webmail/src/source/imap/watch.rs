@@ -13,7 +13,9 @@ fn standing(line: &[u8], response: &Response<'_>) -> Option<(FolderName, Option<
     let Response::MailboxData(MailboxDatum::Status { mailbox, status }) = response else {
         return None;
     };
-    let folder = named(&String::from_utf8_lossy(&plain(line, mailbox.as_bytes())))?;
+    let name = plain(line, mailbox.as_bytes());
+    let name = str::from_utf8(&name).ok()?;
+    let folder = named(name).or_else(|| FolderName::parse(name))?;
     let highest = status.iter().find_map(|attribute| match attribute {
         StatusAttribute::HighestModSeq(number) => Some(*number),
         _ => None,
@@ -107,13 +109,14 @@ mod tests {
             "IDLE" => {
                 "+ idling\r\n* OK Still here\r\n* STATUS INBOX (UIDNEXT 4 HIGHESTMODSEQ 6)\r\n\
                  * STATUS \"&BCEERwQ1BEIEMA-\" (HIGHESTMODSEQ 2)\r\n\
+                 * STATUS {10}\r\nСчета (HIGHESTMODSEQ 3)\r\n* STATUS \"R&D \\\"x\\\"\" (HIGHESTMODSEQ 4)\r\n\
                  * NO NOTIFY error, some events may have got lost\r\n"
             }
             other => panic!("{other}"),
         })
         .await;
         assert_eq!(standings, ["INBOX 5", "Счета 1"]);
-        assert_eq!(news, ["INBOX 6", "Счета 2"]);
+        assert_eq!(news, ["INBOX 6", "Счета 2", "Счета 3", "R&D \"x\" 4"]);
         assert_eq!(end, Refusal::unavailable("news may have got lost"));
     }
 
