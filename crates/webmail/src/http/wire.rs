@@ -86,6 +86,21 @@ impl From<Difference> for Changes {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum Event {
+    Folder {
+        #[serde(rename = "box")]
+        number: String,
+        folder: String,
+    },
+    Poll {
+        #[serde(rename = "box")]
+        number: String,
+        poll: bool,
+    },
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Act {
@@ -157,6 +172,7 @@ pub(crate) enum Code {
     NoFolder,
     NoTrash,
     FolderChanged,
+    TooManyStreams,
     Internal,
 }
 
@@ -188,7 +204,7 @@ impl Failure {
             Code::FolderChanged | Code::NoTrash => StatusCode::CONFLICT,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
-            Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            Code::TooManyAttempts | Code::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
             Code::MailUnavailable | Code::TooSlow => StatusCode::SERVICE_UNAVAILABLE,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }

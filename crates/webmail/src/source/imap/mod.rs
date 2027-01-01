@@ -5,6 +5,7 @@ mod listing;
 mod meter;
 mod numbers;
 mod quote;
+mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -16,6 +17,7 @@ use async_imap::imap_proto::{
     AttributeValue, Capability, MailboxDatum, Outcome, Response, ResponseCode, Status,
     StatusAttribute,
 };
+use async_imap::types::ResponseData;
 use async_imap::{Client, Session};
 use async_trait::async_trait;
 use tokio::net::UnixStream;
@@ -29,7 +31,7 @@ use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
     Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, Order, PAGE, Page, Place,
-    Refusal, Since, Source,
+    Refusal, Since, Source, Tell,
 };
 use crate::address::Address;
 use crate::secret::Secret;
@@ -175,7 +177,7 @@ impl Open {
         let asked = Instant::now();
         let verb = command.split(' ').next();
         let most = match verb {
-            Some("LIST") => LIST_MAX,
+            Some("LIST" | "NOTIFY") => LIST_MAX,
             _ => ANSWER_MAX,
         };
         self.session.get_mut().refill(most);
@@ -185,10 +187,7 @@ impl Open {
             .await
             .map_err(|error| refusal(&error))?;
         loop {
-            let answer = self.session.read_response().await;
-            let answer = answer
-                .map_err(|error| broken(&error))?
-                .ok_or_else(|| Refusal::unavailable("the connection was closed"))?;
+            let answer = self.answer().await?;
             match answer.parsed() {
                 Response::Done {
                     tag: own,
@@ -207,6 +206,13 @@ impl Open {
                 }
             }
         }
+    }
+
+    async fn answer(&mut self) -> Result<ResponseData, Refusal> {
+        let answer = self.session.read_response().await;
+        answer
+            .map_err(|error| broken(&error))?
+            .ok_or_else(|| Refusal::unavailable("the connection was closed"))
     }
 
     async fn enable(&mut self) -> Result<(), Refusal> {
@@ -469,6 +475,17 @@ impl Mailbox for Open {
 
     async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
         self.carry_out(order).await
+    }
+
+    async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal> {
+        self.begin_watch(standings).await
+    }
+
+    async fn news(&mut self, tell: Tell<'_>) -> Refusal {
+        match self.wait(tell).await {
+            Err(refusal) => refusal,
+            Ok(never) => match never {},
+        }
     }
 
     async fn sign_out(mut self: Box<Self>) {

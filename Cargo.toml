@@ -20,6 +20,7 @@ axum = { version = "0.8", default-features = false, features = ["json", "query"]
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 encodify = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
 keel-webmail = { path = "crates/webmail" }

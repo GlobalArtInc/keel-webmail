@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
 use super::*;
@@ -16,7 +18,7 @@ use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
     Action, Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Mark,
-    Order, Page, Person, Place, Role, Since, Source,
+    Order, Page, Person, Place, Role, Since, Source, Tell,
 };
 
 const START: u64 = 1_800_000_000;
@@ -30,6 +32,7 @@ struct Server {
     asked: AtomicUsize,
     open: AtomicUsize,
     orders: Mutex<Vec<Order>>,
+    bell: Notify,
 }
 
 impl Server {
@@ -175,6 +178,17 @@ impl Mailbox for Opened {
         Ok(())
     }
 
+    async fn watch(&mut self, _: Tell<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    async fn news(&mut self, tell: Tell<'_>) -> Refusal {
+        loop {
+            self.server.bell.notified().await;
+            tell(FolderName::parse("Счета").unwrap(), None);
+        }
+    }
+
     async fn sign_out(self: Box<Self>) {}
 }
 
@@ -204,6 +218,7 @@ impl Source for Door {
 
 struct Site {
     _home: tempfile::TempDir,
+    time: Arc<AtomicU64>,
     server: Arc<Server>,
     router: Router,
     base: &'static str,
@@ -242,22 +257,29 @@ impl Site {
     fn new(base: &'static str, host: &'static str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let time = Arc::new(AtomicU64::new(START));
-        let clock: Clock = Arc::new(move || time.load(Ordering::SeqCst));
+        let shown = time.clone();
+        let clock: Clock = Arc::new(move || shown.load(Ordering::SeqCst));
         let server = Arc::new(Server::default());
         server.set("anna@example.org", &RIGHT);
         let source = Arc::new(Door(server.clone()));
         let most = Limits::default().mail_connections;
         let connections = Arc::new(Connections::new(source, most));
+        let sessions = Sessions::open(home.path().join("s"), clock.clone());
+        let sessions = Arc::new(sessions.unwrap());
+        let checks = Arc::new(Checks::new(connections.clone(), Duration::from_secs(30)));
+        let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
         let app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
-            connections.clone(),
-            Checks::new(connections, Duration::from_secs(30)),
-            Arc::new(Sessions::open(home.path().join("s"), clock.clone()).unwrap()),
+            connections,
+            checks,
+            sessions,
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
             Guard::new(&Limits::default()),
+            Arc::new(watches),
         );
         Self {
             _home: home,
+            time,
             server,
             router: router(app),
             base: if base == "/" { "" } else { base },
@@ -320,6 +342,12 @@ impl Site {
     async fn get(&self, path: &str, jar: &str) -> Answer {
         let request = self.request("GET", path).header("cookie", jar);
         self.send(request.body(Body::empty()).unwrap()).await
+    }
+
+    async fn listen(&self, jar: &str) -> Response {
+        let request = self.request("GET", "/api/events").header("cookie", jar);
+        let request = request.body(Body::empty()).unwrap();
+        self.router.clone().oneshot(request).await.unwrap()
     }
 
     async fn me(&self, jar: &str) -> Answer {
@@ -836,6 +864,65 @@ async fn an_order_about_letters_is_checked_and_carried_out() {
         let orders = std::mem::take(&mut *site.server.orders.lock().unwrap());
         assert_eq!(orders, [wanted(meant)]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_are_told_until_the_session_signs_out() {
+    let site = Site::own();
+    assert_eq!(site.get("/api/events", "").await.code(), SIGNED_OUT);
+    let (jar, own) = site.enter().await;
+    let response = site.listen(&jar).await;
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let mut lines = response.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    site.server.bell.notify_one();
+    let number = own.rsplit('/').next().unwrap();
+    let event = format!("data: {{\"box\":\"{number}\",\"folder\":\"Счета\"}}\n\n");
+    assert_eq!(lines.next().await.unwrap().unwrap(), event);
+    for _ in 0..3 {
+        assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    }
+    let mut more = Vec::new();
+    for _ in 0..4 {
+        more.push(site.listen(&jar).await);
+    }
+    let refused = site.get("/api/events", &jar).await;
+    assert_eq!(refused.code(), (429, "too_many_streams"));
+    site.post("/api/sign-out", &jar).await;
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn listening_does_not_prolong_a_session_and_ends_with_it() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    let (other, _) = site.enter().await;
+    site.time.fetch_add(12 * 60 * 60 - 1, Ordering::SeqCst);
+    let mut lines = site.listen(&jar).await.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    site.time.fetch_add(1, Ordering::SeqCst);
+    let end = timeout(Duration::from_secs(26), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
+    assert_eq!(site.me(&other).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signing_out_everywhere_ends_every_stream_and_the_watch() {
+    let site = Site::own();
+    let (first, _) = site.enter().await;
+    let (second, _) = site.enter().await;
+    let mut lines = site.listen(&first).await.into_body().into_data_stream();
+    assert!(lines.next().await.is_some());
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 1);
+    let left = site.post("/api/sign-out-everywhere", &second).await;
+    assert_eq!(left.status, 204);
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

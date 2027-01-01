@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout};
 
 use crate::address::Address;
@@ -27,6 +27,19 @@ pub(crate) struct Lease {
     session: Digest,
     ticket: Ticket,
     turn: OwnedSemaphorePermit,
+}
+
+pub(crate) struct Seat {
+    pub(crate) lost: oneshot::Receiver<()>,
+    number: u64,
+    connections: Arc<Connections>,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut state = self.connections.hold();
+        state.seated.retain(|(number, _)| *number != self.number);
+    }
 }
 
 struct Idle {
@@ -59,6 +72,8 @@ impl Default for Own {
 struct State {
     sessions: HashMap<Digest, Entry>,
     mailboxes: HashMap<Digest, Own>,
+    seated: Vec<(u64, oneshot::Sender<()>)>,
+    seats: u64,
     waiting: usize,
     endings: u64,
 }
@@ -88,6 +103,13 @@ impl State {
                 true
             }
             None => false,
+        }
+    }
+
+    fn unseat_oldest(&mut self) {
+        if !self.seated.is_empty() {
+            let (_, lost) = self.seated.remove(0);
+            lost.send(()).ok();
         }
     }
 }
@@ -133,7 +155,42 @@ impl Connections {
         self.enter(session, place).await
     }
 
-    async fn enter(&self, session: &Session, place: Place) -> Result<Box<dyn Mailbox>, Refusal> {
+    pub(crate) async fn seat(self: &Arc<Self>) -> Result<(Place, Seat), Refusal> {
+        let free = {
+            let mut state = self.hold();
+            let free = self.places.for_session_now();
+            if free.is_none() && !state.part_with_oldest(|_| true) {
+                return Err(Refusal::unavailable("every connection is taken"));
+            }
+            free
+        };
+        let place = match free {
+            Some(place) => place,
+            None => self.places.for_session().await?,
+        };
+        let (sender, lost) = oneshot::channel();
+        let mut state = self.hold();
+        if state.waiting > 0 {
+            return Err(Refusal::unavailable("requests wait for a connection"));
+        }
+        state.seats += 1;
+        let number = state.seats;
+        state.seated.push((number, sender));
+        drop(state);
+        let connections = self.clone();
+        let seat = Seat {
+            lost,
+            number,
+            connections,
+        };
+        Ok((place, seat))
+    }
+
+    pub(crate) async fn enter(
+        &self,
+        session: &Session,
+        place: Place,
+    ) -> Result<Box<dyn Mailbox>, Refusal> {
         let source = &self.source;
         source
             .sign_in(&session.address, &session.password, place)
@@ -296,7 +353,9 @@ impl Connections {
                 return Ok(place);
             }
             state.waiting += 1;
-            state.part_with_oldest(|_| true);
+            if !state.part_with_oldest(|_| true) {
+                state.unseat_oldest();
+            }
             Waiting(self)
         };
         self.places.for_session().await
@@ -506,6 +565,31 @@ mod tests {
                 .values()
                 .all(|own| own.waiting == 0)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seat_gives_way_after_the_connections_that_rest() {
+        let (_, connections) = bench(4);
+        let is_lost = |seat: &mut Seat| seat.lost.try_recv().is_ok();
+        let (first, mut first_seat) = connections.seat().await.unwrap();
+        let (_second, mut second_seat) = connections.seat().await.unwrap();
+        used(&connections, 1).await;
+        used(&connections, 2).await;
+        assert!(!is_lost(&mut first_seat) && !is_lost(&mut second_seat));
+        let busy = taken(&connections, 2).await;
+        assert!(connections.seat().await.is_err());
+        let waiting = tokio::spawn({
+            let connections = connections.clone();
+            async move { used(&connections, 3).await }
+        });
+        yield_now().await;
+        assert!(is_lost(&mut first_seat) && !is_lost(&mut second_seat));
+        drop((first, first_seat));
+        waiting.await.unwrap();
+        let (_third, _third_seat) = connections.seat().await.unwrap();
+        drop(busy);
+        drop(second_seat);
+        assert_eq!(connections.hold().seated.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

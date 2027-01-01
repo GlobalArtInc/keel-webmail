@@ -1,5 +1,6 @@
 mod acting;
 mod cookies;
+mod events;
 mod listen;
 mod reading;
 mod visitor;
@@ -30,6 +31,7 @@ use crate::guard::{Guard, Subject};
 use crate::secret::Secret;
 use crate::session::{Session, Sessions};
 use crate::source::Refusal;
+use crate::watches::Watches;
 pub(crate) use listen::listen;
 use visitor::{Visitor, admit};
 use wire::{Code, Failure, Me, SignIn};
@@ -43,20 +45,22 @@ pub(crate) type Shared = Arc<App>;
 pub(crate) struct App {
     base: BasePath,
     connections: Arc<Connections>,
-    checks: Checks,
+    checks: Arc<Checks>,
     sessions: Arc<Sessions>,
     browsers: Arc<Browsers>,
     guard: Arc<Guard>,
+    watches: Arc<Watches>,
 }
 
 impl App {
     pub(crate) fn new(
         base: BasePath,
         connections: Arc<Connections>,
-        checks: Checks,
+        checks: Arc<Checks>,
         sessions: Arc<Sessions>,
         browsers: Arc<Browsers>,
         guard: Arc<Guard>,
+        watches: Arc<Watches>,
     ) -> Self {
         Self {
             base,
@@ -65,6 +69,7 @@ impl App {
             sessions,
             browsers,
             guard,
+            watches,
         }
     }
 
@@ -95,14 +100,9 @@ impl App {
             Ok(done) => Ok(done),
             Err(Refusal::Denied) => {
                 tracing::warn!(mailbox = %address, "the password no longer fits, every session ends");
-                self.checks.forget_mailbox(address.digest());
-                let (address, connections) = (address.clone(), self.connections.clone());
-                self.stored(move |sessions, _| {
-                    let ended = sessions.end_all(&address);
-                    connections.close_mailbox(address.digest());
-                    ended
-                })
-                .await?;
+                let (address, watches) = (address.clone(), self.watches.clone());
+                self.stored(move |_, _| watches.end_mailbox(&address))
+                    .await?;
                 Err(Code::SignedOut.into())
             }
             Err(Refusal::NoFolder) => Err(Code::NoFolder.into()),
@@ -135,6 +135,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/sign-out", post(sign_out))
         .route("/api/sign-out-everywhere", post(sign_out_everywhere))
         .route("/api/me", get(me))
+        .route("/api/events", get(events::events))
         .route("/api/m/{box}/folders", get(reading::folders))
         .route("/api/m/{box}/letters", get(reading::letters))
         .route("/api/m/{box}/letters/changes", get(reading::changes))
@@ -207,7 +208,7 @@ async fn sign_in(
     let browser = browser.map_or_else(Browser::fresh, Ok)?;
     let remember = form.remember;
     let mailbox = address.to_string();
-    let connections = app.connections.clone();
+    let watches = app.watches.clone();
     let (key, number, browser) = app
         .stored(move |sessions, browsers| {
             let (key, number) = sessions.begin(&address, &form.password, remember)?;
@@ -215,7 +216,7 @@ async fn sign_in(
             if let Some(former) = former
                 && sessions.end(&former)?
             {
-                connections.close(&former.name());
+                watches.close(&former.name());
             }
             Ok((key, number, browser))
         })
@@ -257,10 +258,10 @@ fn is_sendable(password: &Secret) -> bool {
 async fn sign_out(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, Failure> {
     if let Some(key) = cookies::session(&headers) {
         app.checks.forget(&key.name());
-        let connections = app.connections.clone();
+        let watches = app.watches.clone();
         app.stored(move |sessions, _| {
             if sessions.end(&key)? {
-                connections.close(&key.name());
+                watches.close(&key.name());
             }
             Ok(())
         })
@@ -288,14 +289,11 @@ async fn ended_everywhere(app: &App, headers: &HeaderMap) -> Result<Browser, Fai
     let outcome = app.checks.ask(&session).await;
     app.judged(&session.address, outcome).await?;
     let address = session.address;
-    let connections = app.connections.clone();
-    app.checks.forget_mailbox(address.digest());
+    let watches = app.watches.clone();
     let browser = Browser::fresh()?;
     let (count, browser) = app
-        .stored(move |sessions, browsers| {
-            let ended = sessions.end_all(&address);
-            connections.close_mailbox(address.digest());
-            let count = ended?;
+        .stored(move |_, browsers| {
+            let count = watches.end_mailbox(&address)?;
             browsers.forget_all(&address)?;
             browsers.remember(&browser, &address)?;
             Ok((count, browser))
