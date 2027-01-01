@@ -235,7 +235,7 @@ same "the pages have neither a gap nor a repeat" "$(for page in p1 p2 p3; do uid
 same "the new letter is on the first page, decoded" \
   "$(letters p1 INBOX) $(field p1 '.letters[0] | "\(.subject)|\(.start)"')" "200 Привет|Привет, Anna"
 
-seed .Счета 1 60
+seed '.&BCEERwQ1BEIEMA-' 1 60
 letters before Счета >/dev/null
 former=$(field before .next)
 sleep 1.1

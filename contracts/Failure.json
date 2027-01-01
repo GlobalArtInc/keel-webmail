@@ -31,6 +31,8 @@
         "mail_unavailable",
         "too_slow",
         "signed_out",
+        "no_folder",
+        "folder_changed",
         "internal"
       ]
     }

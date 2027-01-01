@@ -57,6 +57,9 @@ service anvil {
 This holds for every other port of that Dovecot too. What is left there is its fixed delay of 2
 seconds for each failure.
 
+Dovecot allows 10 connections of one mailbox from one address by default, and everyone behind the unix
+socket is one address. Set `mail_max_userip_connections` of the protocol `imap` to 50.
+
 Dovecot should ask only about its mailboxes. Debian includes `auth-system.conf.ext`, so PAM is asked
 first about every address. That slows each sign-in by one to two seconds and takes a refused one past
 the 3 seconds that hide its reason.
@@ -71,6 +74,8 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `POST sign-out` | none | `204` |
 | `POST sign-out-everywhere` | none | `204`; asks the mail server about the password first, then every session of the mailbox is over and only this browser stays known |
 | `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits, at most once in `recheck_seconds` |
+| `GET m/{box}/folders` | none | `200` with `Folders` |
+| `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
 
 Every failure is a `Failure` with a `code`.
 
@@ -80,6 +85,8 @@ Every failure is a `Failure` with a `code`.
 - `mail_unavailable`: the mail server did not answer, or answered with something other than a verdict
   on the password. It counts as no failed attempt and ends no session.
 - `too_slow`: the request took longer than 30 seconds.
+- `no_folder`: there is no such folder, or it cannot be opened.
+- `folder_changed`: `before` belongs to a folder that was made anew since. Start from its end again.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -88,6 +95,41 @@ A request that changes something needs `Origin` equal to `https://<Host>` and th
 
 A login without `@` is completed when the name of the page is `webmail.<domain>`. On any other name
 the whole address is needed.
+
+## Folders and letters
+
+`{box}` is the random number of the mailbox in this session, as `Me` gives it in `box`. Any other number
+is `not_found`.
+
+`folder` in `Folders` is the whole name, and the one to ask for letters with. `name` is its last part
+and `parent` the whole name of the folder above. A folder with `canOpen: false` only holds others, and
+has no counts. A name is up to 1000 bytes of UTF-8 without NUL, CR and LF.
+
+A page of letters goes from the newest to the oldest. `next` is passed back as `before` to get the page
+after it, and is `null` on the last one. It names a letter, not a position, so letters that arrive or
+go in between neither repeat nor hide another one. `highestModSeq` is a string, since it may not fit
+the numbers of a browser.
+
+`subject`, `name` and `address` are text of up to 1000 characters, decoded from RFC 2047; what cannot
+be decoded is shown as U+FFFD. `to` names 20 people at most. `start` is up to 200 characters of the
+first 1024 bytes of the text, and of HTML only the words. All of them are words of a stranger: text,
+never markup.
+
+An answer of the mail server over 2 MiB, or one that is not understood, breaks the connection. A page
+is then read once more without the structure of its letters: `start` is empty and `hasAttachments` is
+`false` on that page, but one hostile letter does not hide the others.
+
+## Connections
+
+A session has up to two connections to the mail server, and they are used again. One is closed after a
+minute of rest, when its session is signed out, when every session of the mailbox ends, and when the
+mail server refuses the password. When `mail_connections` are taken, the one that rests longest is
+closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`.
+
+Dovecot does not close the connections of a mailbox when its password changes or it is suspended. `GET
+me` is content with a connection that still answers, so no connection is used for longer than 5
+minutes: after that the password is asked about again, however busy the session is. Whoever needs it at
+once runs `doveadm kick` for the mailbox.
 
 ## Sessions
 
@@ -120,13 +162,17 @@ browser that asked.
 
 ## Journal
 
-It never holds passwords, cookies or what was typed as a login that failed.
+It never holds passwords, cookies or what was typed as a login that failed, and nothing of a letter: no
+subjects, no addresses of senders, no names of folders. Of an error of the mail server only its code is
+written.
 
 The IMAP library writes every command, the password included, to the crate `log` at the level `trace`,
 so the crate `keel-webmail` compiles that level out, which silences `trace` of everyone in the same
 program who writes through `log`, and does not build when it is on.
 
 ## Stand
+
+`cargo fuzz run folder_name` checks that the name of a folder is always one argument of a command.
 
 `hack/stand/run.sh <binary>` runs the client without a network against Dovecot of Debian 13 in a
 container. CI does it on every pull request.

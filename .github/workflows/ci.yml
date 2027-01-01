@@ -129,7 +129,7 @@ jobs:
       - name: Any name is refused or written as one argument
         env:
           RUSTC_BOOTSTRAP: '1'
-        run: cargo fuzz run --sanitizer none folder_name -- -max_total_time=60 -max_len=1100
+        run: cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu folder_name -- -max_total_time=60 -max_len=1100
 
   stand:
     name: stand with a real Dovecot

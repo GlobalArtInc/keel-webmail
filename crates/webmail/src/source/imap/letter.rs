@@ -4,8 +4,7 @@ use async_imap::imap_proto::{
     Address, AttributeValue, BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure,
     ContentEncoding,
 };
-use chrono::{DateTime, SecondsFormat};
-use mail_parser::Encoding;
+use mail_parser::{DateTime, Encoding};
 
 use super::quote::plain;
 use crate::source::text::{TextPart, header};
@@ -75,8 +74,9 @@ fn flag(name: &str) -> Option<Flag> {
 }
 
 fn moment(date: &str) -> Option<String> {
-    let moment = DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z").ok()?;
-    Some(moment.to_utc().to_rfc3339_opts(SecondsFormat::Secs, true))
+    let moment = DateTime::parse_rfc822(&date.replacen('-', " ", 2))?;
+    let moment = moment.is_valid().then(|| moment.to_timestamp())?;
+    Some(DateTime::from_timestamp(moment).to_rfc3339())
 }
 
 fn shown(line: &[u8], value: Option<&Cow<'_, [u8]>>) -> String {
@@ -210,6 +210,19 @@ mod tests {
         assert_eq!(read.from, Some(person("Анна", "anna@example.org")));
         let to = [person("", "boris@example.org"), person("Clara", "clara")];
         assert_eq!(read.to, to);
+    }
+
+    #[test]
+    fn the_time_of_arrival_is_told_in_utc() {
+        for (sent, told) in [
+            ("01-Jan-2027 03:04:05 +0300", Some("2027-01-01T00:04:05Z")),
+            (" 1-Mar-2024 00:30:00 +0100", Some("2024-02-29T23:30:00Z")),
+            ("31-Dec-2026 22:00:00 -0530", Some("2027-01-01T03:30:00Z")),
+            ("", None),
+            ("never", None),
+        ] {
+            assert_eq!(moment(sent).as_deref(), told, "{sent}");
+        }
     }
 
     #[test]
