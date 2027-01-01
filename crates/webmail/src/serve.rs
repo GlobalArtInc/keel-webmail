@@ -1,0 +1,178 @@
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::future::IntoFuture;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::oneshot;
+use tokio::time::{MissedTickBehavior, interval, timeout};
+use tracing_subscriber::filter::LevelFilter;
+
+use crate::browsers::Browsers;
+use crate::config::{Config, Level, Log, LogFormat};
+use crate::guard::Guard;
+use crate::http::{App, router};
+use crate::session::{Sessions, system_clock};
+use crate::socket;
+use crate::source::Imap;
+
+const SWEEP_EVERY: Duration = Duration::from_mins(10);
+const FINISH_WITHIN: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("the state directory {path} could not be used: {source}")]
+    State {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("another process already works with the state directory {0}")]
+    Busy(PathBuf),
+    #[error("could not listen on {path}: {source}")]
+    Socket {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not wait for the signals of the system: {0}")]
+    Signals(#[source] io::Error),
+    #[error("serving the socket failed: {0}")]
+    Serve(#[source] io::Error),
+}
+
+pub fn start_log(log: &Log) {
+    let level = match log.level {
+        Level::Error => LevelFilter::ERROR,
+        Level::Warn => LevelFilter::WARN,
+        Level::Info => LevelFilter::INFO,
+        Level::Debug => LevelFilter::DEBUG,
+    };
+    let lines = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(io::stderr);
+    match log.format {
+        LogFormat::Json => lines.json().init(),
+        LogFormat::Text => lines.with_ansi(false).init(),
+    }
+}
+
+pub async fn run(config: Config) -> Result<(), RunError> {
+    let _alone = alone(&config.state_dir)?;
+    let unusable = |source| RunError::State {
+        path: config.state_dir.clone(),
+        source,
+    };
+    let clock = system_clock();
+    let sessions = Sessions::open(config.state_dir.join("sessions"), clock.clone());
+    let sessions = Arc::new(sessions.map_err(unusable)?);
+    let browsers = Browsers::open(config.state_dir.join("devices"), clock);
+    let browsers = Arc::new(browsers.map_err(unusable)?);
+    let mut terminate = signal(SignalKind::terminate()).map_err(RunError::Signals)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(RunError::Signals)?;
+    let listener = socket::bind(&config.socket).map_err(|source| RunError::Socket {
+        path: config.socket.clone(),
+        source,
+    })?;
+    let guard = Guard::new(&config.limits);
+    let source = Imap::new(config.imap_socket, config.limits.mail_connections);
+    let app = App::new(
+        config.base_path,
+        Box::new(source),
+        sessions.clone(),
+        browsers.clone(),
+        guard,
+    );
+    let sweeper = tokio::spawn(sweep(sessions, browsers));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = axum::serve(listener, router(app))
+        .with_graceful_shutdown(async move {
+            stopped.await.ok();
+        })
+        .into_future();
+    let mut serving = pin!(serving);
+    tracing::info!(socket = %config.socket.display(), "listening");
+    let served = tokio::select! {
+        served = &mut serving => served,
+        () = either(&mut terminate, &mut interrupt) => {
+            drop(stop);
+            tracing::info!("stopping");
+            timeout(FINISH_WITHIN, serving).await.unwrap_or_else(|_| {
+                tracing::warn!("requests were still open at the end");
+                Ok(())
+            })
+        }
+    };
+    sweeper.abort();
+    served.map_err(RunError::Serve)
+}
+
+async fn either(one: &mut Signal, other: &mut Signal) {
+    tokio::select! {
+        _ = one.recv() => {}
+        _ = other.recv() => {}
+    }
+}
+
+fn alone(state: &Path) -> Result<File, RunError> {
+    let unusable = |source| RunError::State {
+        path: state.to_owned(),
+        source,
+    };
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state)
+        .map_err(unusable)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state.join("lock"))
+        .map_err(unusable)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(RunError::Busy(state.to_owned())),
+        Err(TryLockError::Error(source)) => Err(unusable(source)),
+    }
+}
+
+async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>) {
+    let mut turns = interval(SWEEP_EVERY);
+    turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        turns.tick().await;
+        let (sessions, browsers) = (sessions.clone(), browsers.clone());
+        let swept = tokio::task::spawn_blocking(move || {
+            let ended = sessions.sweep();
+            browsers.sweep()?;
+            ended
+        })
+        .await;
+        match swept.map_err(io::Error::other).flatten() {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "removed expired sessions"),
+            Err(error) => tracing::error!(%error, "expired sessions could not be removed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_directory_has_one_owner_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join("state");
+        let held = alone(&state).unwrap();
+        assert!(matches!(alone(&state), Err(RunError::Busy(_))));
+        drop(held);
+        alone(&state).unwrap();
+    }
+}

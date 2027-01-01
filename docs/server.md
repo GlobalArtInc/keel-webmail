@@ -1,0 +1,97 @@
+# The process `webmail`
+
+`keel-webmail serve --config <file>` answers HTTP on a unix socket and reaches the mail server over
+another one. It needs no network: both sockets are files, and the process is meant to run without
+any other address family. The crate `keel-webmail` offers the same as `run(Config)`.
+
+## Settings
+
+A YAML file, `/etc/keel-webmail/config.yaml` by default. An unknown, missing or wrong setting stops
+the start, and the message names it.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `socket` | required | The HTTP socket the client listens on, mode `0660`. Its directory must exist. |
+| `imap_socket` | required | The unix socket of the IMAP server. |
+| `state_dir` | required | Sessions and known browsers, `0700`. One process at a time works with it. |
+| `base_path` | `/` | The path the client lives under, such as `/webmail`. |
+| `limits.failures_per_address` | `20` | Failed sign-ins in ten minutes from one address before it has to wait. |
+| `limits.failures_per_mailbox` | `10` | The same for one mailbox. |
+| `limits.mail_connections` | `60` | Connections to the mail server at one time. |
+| `log.level` | `info` | `error`, `warn`, `info` or `debug`. |
+| `log.format` | `json` | `json` or `text`, to standard error. |
+
+## The server in front
+
+Whoever passes the requests to the socket ends TLS, and is trusted for two headers. It must set them
+itself and never pass on what the browser sent in their place:
+
+- `X-Real-IP` is the address of the person. Failed sign-ins are counted by it.
+- `Host` is the name of the page, with the port when it is not 443.
+
+A request without exactly one of each is refused. Access to the socket is access to these headers, so
+only the group of the server in front may open it. With `base_path` the path is passed on unchanged.
+
+## API
+
+Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contracts).
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST sign-in` | `SignIn` | `200` with `Me`, and the cookies |
+| `POST sign-out` | none | `204` |
+| `POST sign-out-everywhere` | none | `204`; every session of the mailbox is over |
+| `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits |
+
+Every failure is a `Failure` with a `code`.
+
+- `sign_in_failed`: one answer to a wrong password, an unknown or suspended mailbox and a malformed
+  login alike.
+- `too_many_attempts`: comes with `retryAfter` in seconds.
+- `mail_unavailable`: the mail server did not answer, or answered with something other than a verdict
+  on the password. It counts as no failed attempt and ends no session.
+- `signed_out`: there is no session, or there is no more.
+
+A request that changes something needs `Origin` equal to `https://<Host>` and the header
+`X-Keel-Mail: 1`.
+
+A login without `@` is completed when the name of the page is `webmail.<domain>`. On any other name
+the whole address is needed.
+
+## Sessions
+
+Signing in is `LOGIN` on the mail server. The password is needed again for every connection, so the
+session keeps it, sealed with ChaCha20-Poly1305 in `sessions/<SHA-256 of the id>`. The key is derived
+from 32 random bytes that exist only in the cookie. A copy of the disk without the cookie opens
+nothing, and neither does the cookie without the file. Open beside the sealed part are the SHA-256 of
+the address, to end all sessions of a mailbox, and the time the session is over.
+
+- The cookie is `__Host-keel_mail` on a name of its own. Under a `base_path` it is
+  `__Secure-keel_mail` with that `Path`, since `__Host-` demands `/`.
+- A session is over after 12 idle hours. With `remember` it is over after 30 idle days and lives no
+  longer than 90 days.
+- When the mail server refuses the password of a session, every session of that mailbox ends. A wrong
+  password at the sign-in page ends none.
+- A mailbox has at most 50 sessions. One more ends the one closest to its end.
+
+## Guessing
+
+Failed sign-ins are counted in memory by address (a /64 for IPv6) and by mailbox. At the limit the
+next attempt has to wait a minute, then 2, 4, 8 and 15. A quiet hour forgets the pauses. An attempt
+counts from its beginning, so parallel requests gain nothing, and breaking the connection does not
+take it back.
+
+A browser that has signed in to a mailbox before is known by the cookie `keel_mail_known` and counted
+by itself, so strangers who guess cannot shut the owner out. The server keeps a fingerprint of the
+cookie and the mailbox in `devices/` for 180 days.
+
+## Journal
+
+It never holds passwords, cookies or what was typed as a login that failed. The IMAP library writes
+every command, the password included, to the log at the level `trace`. That level is compiled out by
+the feature `max_level_debug` of the crate `log`, and a test holds it.
+
+## Stand
+
+`hack/stand/run.sh <binary>` runs the client without a network against Dovecot of Debian 13 in a
+container. CI does it on every pull request.

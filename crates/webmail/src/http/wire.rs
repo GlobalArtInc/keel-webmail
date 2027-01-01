@@ -1,0 +1,102 @@
+use std::io;
+use std::time::Duration;
+
+use axum::Json;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::secret::Secret;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SignIn {
+    pub(crate) login: String,
+    #[schemars(with = "String")]
+    pub(crate) password: Secret,
+    #[serde(default)]
+    pub(crate) remember: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Me {
+    pub(crate) address: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Code {
+    BadRequest,
+    WrongOrigin,
+    NotFound,
+    WrongMethod,
+    SignInFailed,
+    TooManyAttempts,
+    MailUnavailable,
+    SignedOut,
+    Internal,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Failure {
+    code: Code,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
+}
+
+impl Failure {
+    pub(crate) fn too_many(wait: Duration) -> Self {
+        Self {
+            code: Code::TooManyAttempts,
+            retry_after: Some(wait.as_secs() + 1),
+        }
+    }
+
+    pub(crate) fn code(&self) -> Code {
+        self.code
+    }
+
+    fn status(&self) -> StatusCode {
+        match self.code {
+            Code::BadRequest => StatusCode::BAD_REQUEST,
+            Code::WrongOrigin => StatusCode::FORBIDDEN,
+            Code::NotFound => StatusCode::NOT_FOUND,
+            Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
+            Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
+            Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            Code::MailUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl From<Code> for Failure {
+    fn from(code: Code) -> Self {
+        Self {
+            code,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        tracing::error!(%error, "the state directory could not be used");
+        Code::Internal.into()
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let wait = self.retry_after.map(HeaderValue::from);
+        let mut response = (self.status(), Json(self)).into_response();
+        if let Some(wait) = wait {
+            response.headers_mut().insert(RETRY_AFTER, wait);
+        }
+        response
+    }
+}

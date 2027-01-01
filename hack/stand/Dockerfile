@@ -1,0 +1,13 @@
+FROM mirror.gcr.io/library/debian:13-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl dovecot-imapd iproute2 jq procps util-linux \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --system --user-group --no-create-home --shell /usr/sbin/nologin keel-webmail \
+ && useradd --system --user-group --home-dir /var/vmail --create-home --shell /usr/sbin/nologin vmail
+
+COPY dovecot.conf /etc/dovecot/conf.d/90-stand.conf
+COPY stand.sh /stand/stand.sh
+
+CMD ["/stand/stand.sh"]
