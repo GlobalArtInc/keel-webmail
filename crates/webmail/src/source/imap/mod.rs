@@ -647,9 +647,16 @@ mod tests {
             let (read, mut write) = far.into_split();
             write.write_all(b"* OK ready\r\n").await.unwrap();
             let mut lines = BufReader::new(read).lines();
+            let mut is_selected = false;
             while let Some(line) = lines.next_line().await.unwrap() {
                 let (tag, command) = line.split_once(' ').unwrap();
+                match command.split(' ').next() {
+                    Some("SELECT" | "EXAMINE") => is_selected = true,
+                    Some("UNSELECT") => is_selected = false,
+                    _ => {}
+                }
                 let answer = match command {
+                    "ENABLE QRESYNC" if is_selected => "TAG BAD Not now.\r\n".to_owned(),
                     "ENABLE QRESYNC" => "* ENABLED QRESYNC\r\nTAG OK done\r\n".to_owned(),
                     _ if command.starts_with("LOGIN") => "TAG OK in\r\n".to_owned(),
                     _ => answer(command),

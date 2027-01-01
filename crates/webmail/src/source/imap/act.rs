@@ -131,7 +131,6 @@ mod tests {
             }
         })
         .await;
-        open.tells_vanished = None;
         let order = Order {
             folder: name(folder),
             uid_validity,
@@ -140,6 +139,7 @@ mod tests {
         };
         let outcome = open.act(&order).await;
         assert!(open.examined.is_none());
+        assert_eq!(open.tells_vanished, Some(true));
         let asked = asked.lock().unwrap().clone();
         (outcome, asked)
     }
@@ -188,9 +188,8 @@ mod tests {
         ] {
             let (outcome, asked) = done(folder, 9, action, listed).await;
             assert_eq!(outcome, Ok(()));
-            assert_eq!(asked[0], "ENABLE QRESYNC");
-            assert_eq!(asked[1], format!("SELECT \"{folder}\""));
-            assert_eq!(asked[2..asked.len() - 1], commands);
+            assert_eq!(asked[0], format!("SELECT \"{folder}\""));
+            assert_eq!(asked[1..asked.len() - 1], commands);
             assert_eq!(asked[asked.len() - 1], "UNSELECT");
         }
     }
@@ -200,7 +199,7 @@ mod tests {
         for action in [Action::Delete, Action::Move(name("Bin"))] {
             let (outcome, asked) = done("INBOX", 8, action, listed).await;
             assert_eq!(outcome, Err(Refusal::FolderChanged));
-            assert_eq!(asked, ["ENABLE QRESYNC", "SELECT \"INBOX\"", "UNSELECT"]);
+            assert_eq!(asked, ["SELECT \"INBOX\"", "UNSELECT"]);
         }
     }
 
@@ -208,10 +207,7 @@ mod tests {
     async fn without_a_trash_nothing_is_deleted() {
         let (outcome, asked) = done("INBOX", 9, Action::Delete, |_| "").await;
         assert_eq!(outcome, Err(Refusal::NoTrash));
-        assert_eq!(
-            asked,
-            ["ENABLE QRESYNC", "SELECT \"INBOX\"", LIST_ROLES, "UNSELECT"]
-        );
+        assert_eq!(asked, ["SELECT \"INBOX\"", LIST_ROLES, "UNSELECT"]);
     }
 
     #[tokio::test]
@@ -220,12 +216,12 @@ mod tests {
             (
                 "TAG NO [EXPUNGEISSUED] Some are gone.\r\n",
                 Refusal::unavailable("letters went while they were moved"),
-                5,
+                4,
             ),
             (
                 "TAG NO [TRYCREATE] No such folder.\r\n",
                 Refusal::NoFolder,
-                4,
+                3,
             ),
         ] {
             let action = Action::Move(name("Old"));
