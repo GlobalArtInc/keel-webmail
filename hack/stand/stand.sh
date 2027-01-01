@@ -275,6 +275,15 @@ letters warm Big "$validity.50000" >/dev/null
 same "the last page of 100000 letters" "$(letters end Big) $(in_time end)" "200 in time"
 same "a page in the middle of them" \
   "$(letters middle Big "$validity.50000") $(in_time middle) $(uids middle | head -n 1)" "200 in time 49999"
+for pause in 0 3 0 3; do
+  sleep "$pause"
+  lines=$(wc -l <"$JOURNAL")
+  letters end Big >/dev/null
+  echo "     measured: $(cat "$WORK/end.time") $(tail -n "+$((lines + 1))" "$JOURNAL" | jq -r '.fields | select(.verb) | "\(.verb)=\(.milliseconds)"' | paste -sd' ')"
+done
+lines=$(wc -l <"$JOURNAL")
+letters small Deep >/dev/null
+echo "     small: $(cat "$WORK/small.time") $(tail -n "+$((lines + 1))" "$JOURNAL" | jq -r '.fields | select(.verb) | "\(.verb)=\(.milliseconds)"' | paste -sd' ')"
 echo "     they took: $(cat "$WORK/end.time") and $(cat "$WORK/middle.time")"
 same "the folders beside it" "$(ask folders "m/$box/folders" "$reader") $(in_time folders)" "200 in time"
 

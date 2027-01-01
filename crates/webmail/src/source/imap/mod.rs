@@ -15,7 +15,7 @@ use async_imap::imap_proto::{
 use async_imap::{Client, Session};
 use async_trait::async_trait;
 use tokio::net::UnixStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use self::letter::{letter, uid};
 use self::listing::Listing;
@@ -106,6 +106,8 @@ impl Open {
         command: &str,
         mut take: impl FnMut(&[u8], &Response<'_>) + Send,
     ) -> Result<(), Refusal> {
+        let asked = Instant::now();
+        let verb = command.split(' ').next();
         self.session.get_mut().refill();
         let tag = self
             .session
@@ -122,7 +124,11 @@ impl Open {
                     tag: own,
                     status,
                     outcome,
-                } if *own == tag => return done(status, outcome),
+                } if *own == tag => {
+                    let milliseconds = asked.elapsed().as_millis();
+                    tracing::debug!(verb, milliseconds, "the mail server answered");
+                    return done(status, outcome);
+                }
                 response => take(answer.borrow_owner(), response),
             }
         }
