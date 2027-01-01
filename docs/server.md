@@ -82,6 +82,7 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
 | `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
 | `POST m/{box}/letters/act` | `Act` | `204` |
+| `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
 
@@ -95,6 +96,8 @@ Every failure is a `Failure` with a `code`.
 - `no_trash`: there is no folder for deleted letters, so nothing was deleted.
 - `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
   its end again.
+- `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
+  256, or half of `http_connections` when that is less.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -147,6 +150,24 @@ shown as far as it goes, and an address that the cut may have shortened is left 
 readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
 the others nor the next page.
 
+## Events
+
+`events` is a stream of server-sent events without names and ids. An event with a `folder` says that
+something happened in it, and nothing about what: ask `changes` for the folder that is open, and
+`folders` for the counts. Events of one folder are put together, at most one in a second.
+
+`poll: true` says that nobody watches the mailbox for now. Ask by yourself, once a minute for example,
+until an event with a `folder` comes: it is sent as soon as the mailbox is watched again. Then ask once
+more, since what happened in between was not told.
+
+Open the stream first and read the folders after that, so nothing falls in between. When it ends, open
+it again, and do the same. An answer `signed_out` means the session is over.
+
+Listening does not prolong a session. The stream ends when the session is signed out or ended, and
+within 25 seconds after its time is over. Every 25 seconds a comment is sent, so the server in front
+must not close a silent answer sooner than that, and must not hold back or compress the stream; for
+nginx the header `X-Accel-Buffering: no` is set.
+
 ## Connections
 
 A connection keeps the folder it read last open, so the next page of it costs a few milliseconds even
@@ -160,6 +181,14 @@ minute of rest, when its session is signed out, when every session of the mailbo
 mail server refuses the password. When `mail_connections` are taken, the one that rests longest is
 closed for the newcomer; without one, the request waits for 5 seconds and is `mail_unavailable`. The
 same goes for the eight of a mailbox, among its own connections.
+
+While somebody listens to `events`, one more connection watches the mailbox, however many sessions and
+pages there are. It goes a minute after the last of them, or at once when the last one signs out. Dovecot
+tells it about all personal folders (`NOTIFY`); a mail server without that is watched in the inbox only.
+It is renewed every 5 minutes, and what happened meanwhile is told after it. When the mail server is
+away, it is tried again after a second, then ever less often, up to once a minute. Watches take the
+connections that requests leave: when `mail_connections` are taken, the connections at rest are closed
+first, then the oldest watch, and its listeners are told to ask by themselves.
 
 Dovecot does not close the connections of a mailbox when its password changes or it is suspended. `GET
 me` is content with a connection that still answers, so no connection is used for longer than 5

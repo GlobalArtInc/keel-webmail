@@ -17,6 +17,7 @@ SIGNED_OUT='{"code":"signed_out"}'
 AWAY='{"code":"mail_unavailable"}'
 READER=reader@example.org
 PID=
+LISTENER=
 broken=0
 
 same() {
@@ -132,6 +133,38 @@ uids() {
 
 field() {
   jq -r "$2" "$WORK/$1.body"
+}
+
+listen() {
+  local name=$1 jar=$2
+  : >"$WORK/$name.events"
+  curl -sN --max-time 200 --unix-socket "$SOCKET" -H 'X-Real-IP: 192.0.2.10' -H "Cookie: $jar" \
+    -o "$WORK/$name.events" "http://$PANEL/webmail/api/events" &
+  LISTENER=$!
+}
+
+heard() {
+  local name=$1 event=$2 seconds=$3
+  for _ in $(seq $((seconds * 10))); do
+    if grep -qF -- "$event" "$WORK/$name.events"; then
+      echo heard
+      return
+    fi
+    sleep 0.1
+  done
+  echo "not heard: $(tail -c 200 "$WORK/$name.events" | tr '\n' ' ')"
+}
+
+over_within() {
+  local pid=$1 seconds=$2
+  for _ in $(seq $((seconds * 10))); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo over
+      return
+    fi
+    sleep 0.1
+  done
+  echo open
 }
 
 connections() {
@@ -401,10 +434,42 @@ same "the mail server closed the connection" "$(connections)" 0
 same "a connection the mail server closed is replaced" "$(letters kicked INBOX)" 200
 same "another session does not open this mailbox" \
   "$(ask stranger "m/$box/folders" "$(jar odd)") $(body stranger)" '404 {"code":"not_found"}'
+doveadm kick "$READER" >/dev/null
+sleep 1
+same "a second browser of the reader signs in" "$(sign_in second "$READER" "$RIGHT")" 200
+second=$(jar second)
+since=$SECONDS
+listen first "$reader"
+first_listener=$LISTENER
+listen second "$second"
+second_listener=$LISTENER
+sleep 2
+same "two sessions of a mailbox hold one watch" \
+  "$(connections) $(doveadm who -1 "$READER" 2>/dev/null | grep -c "^$READER")" "1 1"
+deliver INBOX "Letter of news"
+same "a new letter is told within two seconds" "$(heard first '"folder":"INBOX"}' 2) $(heard second '"folder":"INBOX"}' 1)" \
+  "heard heard"
+before=$(wc -l <"$WORK/first.events")
+doveadm flags add -u "$READER" '\Flagged' mailbox Work.Plans all
+sleep 2
+same "a folder nothing changed in is not told" "$(tail -n "+$((before + 1))" "$WORK/first.events" | grep -c data)" 0
+doveadm flags add -u "$READER" '\Answered' mailbox Live uid 1
+same "a flag in another folder is told" "$(heard first '"folder":"Live"}' 2)" heard
+deliver Счета "Letter of news"
+same "the name of the folder is the one of the list" "$(heard first '"folder":"Счета"}' 2)" heard
+same "an event names a mailbox and a folder, nothing else" \
+  "$(sed -n 's/^data: //p' "$WORK/first.events" | jq -r --arg box "$box" 'select(.box != $box or (keys != ["box", "folder"]))' | wc -l)" 0
+while [ $((SECONDS - since)) -lt 35 ]; do sleep 1; done
+deliver Archive "Letter of news"
+same "the stream outlives the time of a request" "$(heard first '"folder":"Archive"}' 2)" heard
+same "and beats" "$([ "$(grep -c '^:' "$WORK/first.events")" -ge 2 ] && echo yes)" yes
+same "one of the two signs out" "$(change out sign-out "$second")" 204
+same "its stream ends, the other goes on" "$(over_within "$second_listener" 2) $(over_within "$first_listener" 1)" "over open"
 same "the reader signs out" "$(change out sign-out "$reader")" 204
+same "the last stream ends" "$(over_within "$first_listener" 2)" over
 sleep 1
 same "no connection is left after it" "$(connections)" 0
-for hidden in "Letter 1" Привет "The text" Счета boris@ clara@; do
+for hidden in "Letter 1" Привет "The text" Счета Archive Desk boris@ clara@; do
   same "nothing of the letters is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done
 
@@ -436,7 +501,11 @@ for hidden in "$RIGHT" "$CHANGED" naïve "$secret"; do
   same "nothing secret is in the journal or the state" \
     "$(grep -rFl -- "$hidden" "$JOURNAL" "$STATE" | wc -l)" 0
 done
+listen last "$(jar odd)"
+sleep 1
 ended=0
+since=$SECONDS
 stop || ended=$?
 same "the program ends when it is told to" "$ended" 0
+same "an open stream does not hold it" "$([ $((SECONDS - since)) -le 2 ] && echo yes) $(over_within "$LISTENER" 1)" "yes over"
 exit "$broken"

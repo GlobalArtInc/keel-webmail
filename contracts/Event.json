@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event",
+  "anyOf": [
+    {
+      "type": "object",
+      "properties": {
+        "box": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "box",
+        "folder"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "box": {
+          "type": "string"
+        },
+        "poll": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "box",
+        "poll"
+      ]
+    }
+  ]
+}

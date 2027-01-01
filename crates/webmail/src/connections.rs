@@ -593,6 +593,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_seat_is_not_taken_while_a_request_waits() {
+        let (_, connections) = bench(2);
+        used(&connections, 1).await;
+        let (seat, ()) = tokio::join!(connections.seat(), used(&connections, 2));
+        assert!(seat.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn nothing_is_kept_for_a_session_that_ended_meanwhile() {
         let (server, connections) = bench(16);
         used(&connections, 1).await;

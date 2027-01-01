@@ -54,7 +54,7 @@ impl Known {
 
 struct Reader {
     number: u64,
-    session: Digest,
+    session: Arc<Session>,
     queue: Arc<Queue>,
 }
 
@@ -80,8 +80,10 @@ impl Watch {
         for reader in self.readers.extract_if(.., |reader| is_meant(reader)) {
             reader.queue.end();
         }
-        if self.readers.is_empty() && before > 0 {
-            self.alone_since = Instant::now();
+        match self.readers.last() {
+            Some(reader) => self.session = reader.session.clone(),
+            None if before > 0 => self.alone_since = Instant::now(),
+            None => {}
         }
     }
 }
@@ -189,14 +191,14 @@ impl Watches {
             let own = watch
                 .readers
                 .iter()
-                .filter(|one| one.session == session.name);
+                .filter(|one| one.session.name == session.name);
             if own.count() >= PER_SESSION {
                 return None;
             }
             watch.session = session.clone();
             watch.readers.push(Reader {
                 number: reader,
-                session: session.name,
+                session: session.clone(),
                 queue: queue.clone(),
             });
             watch.stage.subscribe()
@@ -216,8 +218,14 @@ impl Watches {
 
     pub(crate) fn close(&self, session: &Digest) {
         self.connections.close(session);
-        for watch in self.hold().watches.values_mut() {
-            watch.part_with(|reader| reader.session == *session);
+        let is_over = |watch: &mut Watch| {
+            let is_own = watch.session.name == *session;
+            watch.part_with(|reader| reader.session.name == *session);
+            is_own && watch.readers.is_empty()
+        };
+        let mut state = self.hold();
+        for (_, watch) in state.watches.extract_if(|_, watch| is_over(watch)) {
+            watch.end();
         }
     }
 
@@ -574,10 +582,17 @@ mod tests {
         bench.watches.close(&first.name());
         assert_eq!(told(&one).await, None);
         assert_eq!(told(&two).await, Some(Vec::new()));
+        assert_eq!(bench.counts(), (1, 1));
+        drop(two);
+        bench.watches.close(&second.name());
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(bench.counts(), (1, 0));
+        let two = bench.reading(&second).await;
+        assert_eq!(bench.counts(), (2, 1));
         bench.watches.stop();
         assert_eq!(told(&two).await, None);
         assert_eq!(told(&bench.reading(&second).await).await, None);
         sleep(Duration::from_millis(1)).await;
-        assert_eq!(bench.counts(), (1, 0));
+        assert_eq!(bench.counts(), (2, 0));
     }
 }
