@@ -273,6 +273,10 @@ export class MailboxStore {
       if (generation !== this.generation) {
         return;
       }
+      const held = this.listing();
+      if (held?.folder === folder && held.uidValidity !== page.uidValidity) {
+        this.closeLetter();
+      }
       this.listing.set(without(listingOf(folder, page), this.leavingFrom(folder)));
       this.status.set('ready');
       this.forgetGoneLetter();

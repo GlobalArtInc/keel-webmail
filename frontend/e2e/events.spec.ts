@@ -42,7 +42,7 @@ test('reads the folder again when it is told to', async ({ page, mail }) => {
 test('reads a folder that was made anew from its start', async ({ page, mail }) => {
   await listening(page, mail);
   await openLetter(page, 'Glaze samples');
-  mail.renew('INBOX', [news]);
+  mail.renew('INBOX', [{ ...news, uid: 7 }]);
   mail.tell('INBOX');
   await expect(rows(page)).toHaveCount(1);
   await expect(row(page, news.subject)).toBeVisible();
