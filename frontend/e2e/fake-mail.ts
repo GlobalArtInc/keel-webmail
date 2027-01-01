@@ -61,6 +61,7 @@ export class FakeMail {
   signedIn = false;
   pageSize = 50;
   reloadOnce = false;
+  letterStyle = '';
   refuseSignIn: Refusal | null = null;
   refuseAct: Refusal | null = null;
   dictionary: Record<string, string> | 'built' = {};
@@ -378,6 +379,7 @@ export class FakeMail {
     response.end(
       '<!doctype html><meta charset="utf-8">' +
         '<style>body{margin:8px;font:16px/25px sans-serif;color:#242d42}</style>' +
+        `<style>${this.letterStyle}</style>` +
         `<p>Hi Anna,</p><p>${letter.start}</p>` +
         '<ul><li>The hotel wants 120 plates by March 6.</li><li>No. 3 cracked at the foot.</li></ul>' +
         '<p>The full test sheet is attached, with a photo of each tile by the window.</p>',

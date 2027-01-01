@@ -114,6 +114,31 @@ test('opens a letter in a frame without scripts and marks it read', async ({ pag
   await expect(badge(page, 'INBOX')).toHaveText('2');
 });
 
+for (const style of ['html,body{height:100%}', 'body{min-height:100vh;margin:16px}']) {
+  test(`fits the frame once to a letter styled ${style}`, async ({ page, mail }) => {
+    mail.letterStyle = style;
+    await enter(page, mail);
+    await openLetter(page, THURSDAY);
+    const measured = () =>
+      page.getByTestId('letter-body').evaluate((frame: HTMLIFrameElement) => ({
+        height: frame.getBoundingClientRect().height,
+        textEnd:
+          frame.contentDocument?.querySelector('p:last-of-type')?.getBoundingClientRect().bottom ??
+          Number.MAX_SAFE_INTEGER,
+      }));
+    await expect
+      .poll(async () => {
+        const { height, textEnd } = await measured();
+        return height >= textEnd;
+      })
+      .toBe(true);
+    const first = await measured();
+    await page.waitForTimeout(500);
+    expect((await measured()).height).toBe(first.height);
+    expect(first.height).toBeLessThan(600);
+  });
+}
+
 test('archives, deletes, reports spam and stars', async ({ page, mail }) => {
   await enter(page, mail);
   await openLetter(page, GLAZE);
