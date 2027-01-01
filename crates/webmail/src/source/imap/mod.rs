@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_imap::error::Error;
 use async_imap::imap_proto::{
-    AttributeValue, MailboxDatum, Outcome, Response, ResponseCode, Status,
+    AttributeValue, MailboxDatum, Outcome, Response, ResponseCode, Status, StatusAttribute,
 };
 use async_imap::{Client, Session};
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout};
 use self::letter::{letter, uid};
 use self::listing::Listing;
 use self::meter::Metered;
-use self::quote::plain;
+use self::quote::{named, plain};
 use super::text::{START_BYTES, start};
 use super::{
     Cursor, Detail, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal, Source,
@@ -38,8 +38,16 @@ pub(crate) struct Imap {
     socket: PathBuf,
 }
 
+struct Examined {
+    folder: FolderName,
+    uid_validity: u32,
+    highest_mod_seq: Option<u64>,
+    total: u32,
+}
+
 struct Open {
     session: Session<Metered>,
+    examined: Option<Examined>,
     _place: Place,
 }
 
@@ -77,6 +85,7 @@ impl Imap {
         match client.login(address.as_str(), password.reveal()).await {
             Ok(session) => Ok(Open {
                 session,
+                examined: None,
                 _place: place,
             }),
             Err((error, _)) => Err(refusal(&error)),
@@ -96,6 +105,25 @@ impl Source for Imap {
             Ok(Ok(open)) => Ok(Box::new(open)),
             Ok(Err(refusal)) => Err(refusal),
             Err(_) => Err(Refusal::unavailable("no answer in time")),
+        }
+    }
+}
+
+impl Examined {
+    fn follow(&mut self, response: &Response<'_>) {
+        match response {
+            Response::MailboxData(MailboxDatum::Exists(count)) => self.total = *count,
+            Response::Expunge(_) => self.total = self.total.saturating_sub(1),
+            Response::MailboxData(MailboxDatum::Status { mailbox, status })
+                if named(mailbox).as_ref() == Some(&self.folder) =>
+            {
+                for attribute in status {
+                    if let StatusAttribute::HighestModSeq(number) = attribute {
+                        self.highest_mod_seq = Some(*number);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -129,9 +157,53 @@ impl Open {
                     tracing::debug!(verb, milliseconds, "the mail server answered");
                     return done(status, outcome);
                 }
-                response => take(answer.borrow_owner(), response),
+                response => {
+                    if let Some(examined) = &mut self.examined {
+                        examined.follow(response);
+                    }
+                    take(answer.borrow_owner(), response);
+                }
             }
         }
+    }
+
+    async fn examine(&mut self, folder: &FolderName) -> Result<(u32, Option<u64>, u32), Refusal> {
+        let is_open = self
+            .examined
+            .as_ref()
+            .is_some_and(|one| one.folder == *folder);
+        if is_open {
+            let status = format!("STATUS {} (HIGHESTMODSEQ)", quoted(folder));
+            self.ask(&status, |_, _| {}).await?;
+            self.ask("NOOP", |_, _| {}).await?;
+        } else {
+            self.examined = None;
+            let mut total = 0;
+            let mut validity = None;
+            let mut highest_mod_seq = None;
+            let examine = format!("EXAMINE {}", quoted(folder));
+            self.ask(&examine, |_, response| match response {
+                Response::MailboxData(MailboxDatum::Exists(count)) => total = *count,
+                Response::Data { outcome, .. } => match outcome.code {
+                    Some(ResponseCode::UidValidity(number)) => validity = Some(number),
+                    Some(ResponseCode::HighestModSeq(number)) => highest_mod_seq = Some(number),
+                    _ => {}
+                },
+                _ => {}
+            })
+            .await?;
+            self.examined = Some(Examined {
+                folder: folder.clone(),
+                uid_validity: validity
+                    .ok_or_else(|| Refusal::unavailable("the folder has no UIDVALIDITY"))?,
+                highest_mod_seq,
+                total,
+            });
+        }
+        let examined = self.examined.as_ref();
+        examined
+            .map(|one| (one.uid_validity, one.highest_mod_seq, one.total))
+            .ok_or_else(|| Refusal::unavailable("the folder is not open"))
     }
 
     async fn uid_at(&mut self, number: u32) -> Result<u32, Refusal> {
@@ -180,22 +252,7 @@ impl Mailbox for Open {
         before: Option<Cursor>,
         detail: Detail,
     ) -> Result<Page, Refusal> {
-        let mut total = 0;
-        let mut validity = None;
-        let mut highest_mod_seq = None;
-        let examine = format!("EXAMINE {} (CONDSTORE)", quoted(folder));
-        self.ask(&examine, |_, response| match response {
-            Response::MailboxData(MailboxDatum::Exists(count)) => total = *count,
-            Response::Data { outcome, .. } => match outcome.code {
-                Some(ResponseCode::UidValidity(number)) => validity = Some(number),
-                Some(ResponseCode::HighestModSeq(number)) => highest_mod_seq = Some(number),
-                _ => {}
-            },
-            _ => {}
-        })
-        .await?;
-        let uid_validity =
-            validity.ok_or_else(|| Refusal::unavailable("the folder has no UIDVALIDITY"))?;
+        let (uid_validity, highest_mod_seq, total) = self.examine(folder).await?;
         let high = match before {
             None => total,
             Some(before) if before.uid_validity != uid_validity => {
@@ -341,6 +398,7 @@ fn verdict(text: &str) -> Refusal {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex};
 
     use mail_parser::Encoding;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -451,6 +509,7 @@ mod tests {
         let session = session.map_err(|(error, _)| error).unwrap();
         Open {
             session,
+            examined: None,
             _place: place().await,
         }
     }
@@ -544,6 +603,47 @@ mod tests {
         assert_eq!(changed, Err(Refusal::FolderChanged));
         let again = open.page(&inbox(), None, Detail::Whole).await.unwrap();
         assert_eq!(again.letters.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_folder_stays_open_and_what_happens_in_it_is_followed() {
+        let uids = Arc::new(Mutex::new(vec![5, 6, 7]));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (kept, log) = (uids.clone(), asked.clone());
+        let mut open = opened(move |command| {
+            log.lock().unwrap().push(command.to_owned());
+            let news = match command {
+                "STATUS \"INBOX\" (HIGHESTMODSEQ)" => "* STATUS INBOX (HIGHESTMODSEQ 90)\r\n",
+                "NOOP" => {
+                    *kept.lock().unwrap() = vec![6, 7, 8, 9];
+                    "* 1 EXPUNGE\r\n* 4 EXISTS\r\n"
+                }
+                _ => return mailbox(kept.lock().unwrap().clone())(command),
+            };
+            format!("{news}TAG OK done\r\n")
+        })
+        .await;
+        let first = open.page(&inbox(), None, Detail::Whole).await.unwrap();
+        assert_eq!((first.total, first.highest_mod_seq), (3, Some(77)));
+        let second = open.page(&inbox(), None, Detail::Whole).await.unwrap();
+        assert_eq!((second.total, second.highest_mod_seq), (4, Some(90)));
+        let uids: Vec<_> = second.letters.iter().map(|letter| letter.uid).collect();
+        assert_eq!(uids, [9, 8, 7, 6]);
+        let other = FolderName::parse("Sent").unwrap();
+        open.page(&other, None, Detail::Whole).await.unwrap();
+        open.page(&inbox(), None, Detail::Whole).await.unwrap();
+        let asked = asked.lock().unwrap();
+        let verbs: Vec<_> = asked
+            .iter()
+            .filter_map(|one| one.split(' ').next())
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "EXAMINE", "FETCH", "STATUS", "NOOP", "FETCH", "EXAMINE", "FETCH", "EXAMINE",
+                "FETCH"
+            ]
+        );
     }
 
     #[tokio::test]
