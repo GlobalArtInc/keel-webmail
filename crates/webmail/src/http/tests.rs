@@ -15,8 +15,8 @@ use crate::config::Limits;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
-    Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Page, Person,
-    Place, Role, Since, Source,
+    Action, Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Mark,
+    Order, Page, Person, Place, Role, Since, Source,
 };
 
 const START: u64 = 1_800_000_000;
@@ -29,6 +29,7 @@ struct Server {
     is_cut: Mutex<bool>,
     asked: AtomicUsize,
     open: AtomicUsize,
+    orders: Mutex<Vec<Order>>,
 }
 
 impl Server {
@@ -165,6 +166,15 @@ impl Mailbox for Opened {
         Ok(())
     }
 
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
+        self.still()?;
+        if order.folder.as_str() == "Bare" {
+            return Err(Refusal::NoTrash);
+        }
+        self.server.orders.lock().unwrap().push(order.clone());
+        Ok(())
+    }
+
     async fn sign_out(self: Box<Self>) {}
 }
 
@@ -293,6 +303,13 @@ impl Site {
         let body = json!({ "login": login, "password": password }).to_string();
         let request = self.change("/api/sign-in").header("cookie", jar);
         self.send(request.body(body.into()).unwrap()).await
+    }
+
+    async fn act(&self, own: &str, jar: &str, body: &Value) -> Answer {
+        let path = format!("{own}/letters/act");
+        let request = self.change(&path).header("cookie", jar);
+        self.send(request.body(body.to_string().into()).unwrap())
+            .await
     }
 
     async fn post(&self, path: &str, jar: &str) -> Answer {
@@ -751,6 +768,73 @@ async fn the_changes_of_a_folder_are_answered_as_the_contract_says() {
                 "added": [], "reload": false,
             })
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_about_letters_is_checked_and_carried_out() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let order = |uids: Value, action: Value| json!({ "folder": "INBOX", "uidValidity": 9, "uids": uids, "action": action });
+    let many: Vec<u32> = (1..=501).collect();
+    let mut odd = order(json!([1]), json!("delete"));
+    odd["all"] = json!(true);
+    for body in [
+        odd,
+        order(json!([]), json!("delete")),
+        order(json!([0]), json!("delete")),
+        order(json!(["1:*"]), json!("delete")),
+        order(json!(many), json!("delete")),
+        order(json!([1]), json!("expunge")),
+        order(json!([1]), json!({ "flags": {} })),
+        order(json!([1]), json!({ "flags": { "add": ["deleted"] } })),
+        order(
+            json!([1]),
+            json!({ "flags": { "add": ["seen"], "remove": ["seen"] } }),
+        ),
+        order(
+            json!([1]),
+            json!({ "flags": { "add": ["seen"], "set": [] } }),
+        ),
+        order(json!([1]), json!({ "move": { "to": "INBOX" } })),
+        order(json!([1]), json!({ "move": { "to": "a\r\nb" } })),
+    ] {
+        let answer = site.act(&own, &jar, &body).await;
+        assert_eq!(answer.code(), (400, "bad_request"), "{body}");
+    }
+    let bare = json!({ "folder": "Bare", "uidValidity": 9, "uids": [1], "action": "delete" });
+    let answer = site.act(&own, &jar, &bare).await;
+    assert_eq!(answer.code(), (409, "no_trash"));
+    assert!(site.server.orders.lock().unwrap().is_empty());
+    let stranger = site.act("/api/m/other", &jar, &bare).await;
+    assert_eq!(stranger.code(), (404, "not_found"));
+    let wanted = |action| Order {
+        folder: FolderName::parse("INBOX").unwrap(),
+        uid_validity: 9,
+        uids: (1..=500).collect(),
+        action,
+    };
+    for (action, meant) in [
+        (json!("delete"), Action::Delete),
+        (
+            json!({ "move": { "to": "Old" } }),
+            Action::Move(FolderName::parse("Old").unwrap()),
+        ),
+        (
+            json!({ "flags": { "add": ["seen", "forwarded"], "remove": ["flagged"] } }),
+            Action::Mark {
+                add: vec![Mark::Seen, Mark::Forwarded],
+                remove: vec![Mark::Flagged],
+            },
+        ),
+    ] {
+        *site.server.is_cut.lock().unwrap() = true;
+        let answer = site
+            .act(&own, &jar, &order(json!(many[..500]), action))
+            .await;
+        assert_eq!(answer.status, 204);
+        let orders = std::mem::take(&mut *site.server.orders.lock().unwrap());
+        assert_eq!(orders, [wanted(meant)]);
     }
 }
 

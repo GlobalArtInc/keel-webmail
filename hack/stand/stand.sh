@@ -111,6 +111,17 @@ changes() {
     --data "uidValidity=$validity&since=$since${shown:+&from=${shown%:*}&to=${shown#*:}}"
 }
 
+act() {
+  local name=$1 folder=$2 uids=$3 action=$4
+  change "$name" "m/$box/letters/act" "$reader" -H 'Content-Type: application/json' --data "$(
+    jq -cn --arg folder "$folder" --argjson uidValidity "$validity" --argjson uids "$uids" --argjson action "$action" '$ARGS.named'
+  )"
+}
+
+held() {
+  doveadm search -u "$READER" mailbox "$@" | awk '{ print $2 }' | paste -sd' '
+}
+
 deliver() {
   printf 'From: Clara <clara@example.org>\r\nSubject: %s\r\n\r\nfresh\r\n' "$2" | doveadm save -u "$READER" -m "$1"
 }
@@ -208,7 +219,7 @@ same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 20
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
 
 mailbox "$READER" "$RIGHT"
-doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Live Big
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Live Desk Big
 seed "" 1 120
 same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
 reader=$(jar reader)
@@ -335,6 +346,40 @@ same "they are told once" "$(changes live Live "$since" 1:11) $(field live "$NEW
 seed .Live 100 160
 same "more than fifty new letters mean reading again" \
   "$(changes live Live "$since" 1:11) $(field live "$NEWS")" "200 -|+|71|true"
+
+seed .Desk 1 8
+letters desk Desk >/dev/null
+validity=$(field desk .uidValidity)
+same "flags are set and removed" \
+  "$(act act Desk '[1, 2, 4]' '{"flags": {"add": ["flagged", "answered", "forwarded"], "remove": ["seen"]}}') $(
+    held Desk FLAGGED ANSWERED KEYWORD '$Forwarded' UNSEEN)" "204 1 2 4"
+same "letters are moved, and a repeat does no harm" \
+  "$(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(
+    held Desk ALL) $(held Archive ALL)" "204 204 1 2 5 6 7 8 1 2"
+same "a folder that is not there takes no letters" \
+  "$(act act Desk '[5]' '{"move": {"to": "Nowhere"}}') $(body act) $(held Desk ALL)" '404 {"code":"no_folder"} 1 2 5 6 7 8'
+validity=$((validity - 1))
+for action in '"delete"' '{"move": {"to": "Archive"}}' '{"flags": {"add": ["seen"]}}'; do
+  same "nothing is done by the numbers of a former folder" \
+    "$(act act Desk '[1, 2]' "$action") $(body act) $(held Desk ALL) $(held Desk SEEN)" \
+    '409 {"code":"folder_changed"} 1 2 5 6 7 8 5 7'
+done
+letters inbox INBOX >/dev/null
+validity=$(field inbox .uidValidity)
+same "deleting moves from the inbox to the trash" \
+  "$(act act INBOX '[1, 2, 3]' '"delete"') $(held INBOX UID 1:4) $(held Trash ALL)" "204 4 1 2 3"
+letters trash Trash >/dev/null
+validity=$(field trash .uidValidity)
+doveadm flags add -u "$READER" '\Deleted' mailbox Trash uid 2
+same "deleting in the trash removes these letters and no others" \
+  "$(act act Trash '[1]' '"delete"') $(act act Trash '[1]' '"delete"') $(held Trash ALL)" "204 204 2 3"
+doveadm mailbox rename -u "$READER" Trash Bin
+validity=$(field inbox .uidValidity)
+same "without a trash nothing is deleted" \
+  "$(act act INBOX '[4]' '"delete"') $(body act) $(held INBOX UID 1:4)" '409 {"code":"no_trash"} 4'
+doveadm mailbox rename -u "$READER" Bin Trash
+since=$(field inbox .highestModSeq)
+same "what was done is told as a change" "$(changes acted INBOX "$since" 1:4) $(field acted '.vanished | join(" ")')" "200 1 2 3"
 
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"

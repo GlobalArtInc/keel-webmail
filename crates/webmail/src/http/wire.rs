@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use axum::Json;
@@ -9,7 +10,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::secret::Secret;
-use crate::source::{Difference, Flagged, Folder, Letter, Page};
+use crate::source::{Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Order, Page};
+
+const LETTERS_MAX: usize = 500;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -83,6 +86,62 @@ impl From<Difference> for Changes {
     }
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Act {
+    folder: String,
+    uid_validity: u32,
+    #[schemars(length(min = 1, max = 500))]
+    uids: Vec<NonZeroU32>,
+    action: Deed,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Deed {
+    Flags(Marks),
+    Move(Target),
+    Delete,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Marks {
+    #[serde(default)]
+    add: Vec<Mark>,
+    #[serde(default)]
+    remove: Vec<Mark>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    to: String,
+}
+
+impl Act {
+    pub(crate) fn order(self) -> Option<Order> {
+        let folder = FolderName::parse(&self.folder)?;
+        let action = match self.action {
+            Deed::Flags(Marks { add, remove }) => {
+                let is_something = !add.is_empty() || !remove.is_empty();
+                let is_clear = !add.iter().any(|mark| remove.contains(mark));
+                (is_something && is_clear).then_some(Action::Mark { add, remove })?
+            }
+            Deed::Move(Target { to }) => {
+                Action::Move(FolderName::parse(&to).filter(|to| *to != folder)?)
+            }
+            Deed::Delete => Action::Delete,
+        };
+        (1..=LETTERS_MAX).contains(&self.uids.len()).then(|| Order {
+            folder,
+            uid_validity: self.uid_validity,
+            uids: self.uids.into_iter().map(NonZeroU32::get).collect(),
+            action,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
@@ -96,6 +155,7 @@ pub(crate) enum Code {
     TooSlow,
     SignedOut,
     NoFolder,
+    NoTrash,
     FolderChanged,
     Internal,
 }
@@ -125,7 +185,7 @@ impl Failure {
             Code::BadRequest => StatusCode::BAD_REQUEST,
             Code::WrongOrigin => StatusCode::FORBIDDEN,
             Code::NotFound | Code::NoFolder => StatusCode::NOT_FOUND,
-            Code::FolderChanged => StatusCode::CONFLICT,
+            Code::FolderChanged | Code::NoTrash => StatusCode::CONFLICT,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
             Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,

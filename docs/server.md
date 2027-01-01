@@ -81,6 +81,7 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/folders` | none | `200` with `Folders` |
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
 | `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
+| `POST m/{box}/letters/act` | `Act` | `204` |
 
 Every failure is a `Failure` with a `code`.
 
@@ -91,6 +92,7 @@ Every failure is a `Failure` with a `code`.
   on the password. It counts as no failed attempt and ends no session.
 - `too_slow`: the request took longer than 30 seconds.
 - `no_folder`: there is no such folder, or it cannot be opened.
+- `no_trash`: there is no folder for deleted letters, so nothing was deleted.
 - `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
   its end again.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
@@ -123,6 +125,12 @@ letters after `to`, the newest first. `reload: true` comes with empty lists and 
 has to be read again: the mail server keeps no numbers of changes, over 50 letters are new, or over
 1000 changed or went. An answer may tell something the browser knows already, and never leaves out a
 change.
+
+`act` does one thing to up to 500 letters of a folder: sets and removes flags, moves them, or deletes
+them. Deleting moves to the folder with the role `trash`, and in that folder it removes the letters for
+good. Nothing is done when `uidValidity` is not that of the folder, and letters that are gone already
+are passed over, so the same request may be sent again. When it breaks off in the middle, a part of the
+letters may be done: ask for the changes and repeat.
 
 `subject`, `name` and `address` are text of up to 1000 characters. `subject` and `name` are decoded
 from RFC 2047, and what cannot be decoded is shown as U+FFFD. `address` is never decoded: an encoded

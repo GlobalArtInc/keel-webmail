@@ -7,7 +7,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
 use crate::secret::Secret;
@@ -25,6 +25,7 @@ pub(crate) const PAGE: u32 = 50;
 pub(crate) enum Refusal {
     Denied,
     NoFolder,
+    NoTrash,
     FolderChanged,
     Unreadable,
     Unavailable(String),
@@ -150,6 +151,30 @@ pub(crate) struct Difference {
     pub(crate) reload: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mark {
+    Seen,
+    Flagged,
+    Answered,
+    Forwarded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Mark { add: Vec<Mark>, remove: Vec<Mark> },
+    Move(FolderName),
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Order {
+    pub(crate) folder: FolderName,
+    pub(crate) uid_validity: u32,
+    pub(crate) uids: Vec<u32>,
+    pub(crate) action: Action,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail {
     Whole,
@@ -187,6 +212,8 @@ pub(crate) trait Mailbox: Send {
     ) -> Result<Difference, Refusal>;
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal>;
+
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal>;
 
     async fn sign_out(self: Box<Self>);
 }
@@ -248,6 +275,10 @@ pub(crate) mod testing {
         }
 
         async fn text_start(&mut self, _: &mut [Letter]) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn act(&mut self, _: &Order) -> Result<(), Refusal> {
             Ok(())
         }
 

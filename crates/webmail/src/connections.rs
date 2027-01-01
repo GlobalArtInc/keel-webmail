@@ -175,7 +175,9 @@ impl Connections {
         outcome: Result<T, Refusal>,
     ) -> Option<Result<T, Refusal>> {
         match &outcome {
-            Ok(_) | Err(Refusal::NoFolder | Refusal::FolderChanged) => self.give_back(lease),
+            Ok(_) | Err(Refusal::NoFolder | Refusal::NoTrash | Refusal::FolderChanged) => {
+                self.give_back(lease);
+            }
             Err(Refusal::Unavailable(reason)) if lease.is_reused => {
                 tracing::debug!(reason, "a kept connection was of no use, another is taken");
                 return None;

@@ -1,3 +1,4 @@
+mod acting;
 mod cookies;
 mod listen;
 mod reading;
@@ -105,6 +106,7 @@ impl App {
                 Err(Code::SignedOut.into())
             }
             Err(Refusal::NoFolder) => Err(Code::NoFolder.into()),
+            Err(Refusal::NoTrash) => Err(Code::NoTrash.into()),
             Err(Refusal::FolderChanged) => Err(Code::FolderChanged.into()),
             Err(Refusal::Unreadable) => Err(away("the answer could not be read")),
             Err(Refusal::Unavailable(reason)) => Err(away(&reason)),
@@ -136,6 +138,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/m/{box}/folders", get(reading::folders))
         .route("/api/m/{box}/letters", get(reading::letters))
         .route("/api/m/{box}/letters/changes", get(reading::changes))
+        .route("/api/m/{box}/letters/act", post(acting::act))
         .method_not_allowed_fallback(wrong_method);
     let whole = if shared.base.is_root() {
         api

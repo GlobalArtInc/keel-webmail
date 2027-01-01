@@ -1,3 +1,4 @@
+mod act;
 mod changes;
 mod letter;
 mod listing;
@@ -27,8 +28,8 @@ use self::numbers::set;
 use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
-    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal,
-    Since, Source,
+    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, Order, PAGE, Page, Place,
+    Refusal, Since, Source,
 };
 use crate::address::Address;
 use crate::secret::Secret;
@@ -162,7 +163,7 @@ impl Open {
         match self.reply(command, take).await? {
             Reply::Done | Reply::Expunged => Ok(()),
             Reply::No(refusal) => Err(refusal),
-            Reply::Bad => Err(Refusal::unavailable("the command was not understood")),
+            Reply::Bad => Err(not_understood()),
         }
     }
 
@@ -355,7 +356,7 @@ impl Open {
                     wanted = answered;
                 }
                 Reply::No(_) => return Err(Refusal::Unreadable),
-                Reply::Bad => return Err(Refusal::unavailable("the command was not understood")),
+                Reply::Bad => return Err(not_understood()),
             }
         }
         letters.retain(|_, letter| letter.uid != 0);
@@ -466,6 +467,10 @@ impl Mailbox for Open {
         Ok(())
     }
 
+    async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
+        self.carry_out(order).await
+    }
+
     async fn sign_out(mut self: Box<Self>) {
         match timeout(SIGN_OUT_WITHIN, self.session.logout()).await {
             Ok(Ok(())) => {}
@@ -474,9 +479,14 @@ impl Mailbox for Open {
     }
 }
 
+fn not_understood() -> Refusal {
+    Refusal::unavailable("the command was not understood")
+}
+
 fn reply(status: &Status, outcome: &Outcome<'_>) -> Reply {
     match status {
         Status::Ok => Reply::Done,
+        Status::No if outcome.code == Some(ResponseCode::TryCreate) => Reply::No(Refusal::NoFolder),
         Status::No => match outcome.information.as_deref().and_then(code) {
             Some("EXPUNGEISSUED") => Reply::Expunged,
             Some("NONEXISTENT" | "CANNOT") => Reply::No(Refusal::NoFolder),
@@ -792,6 +802,7 @@ mod tests {
         for (answer, refusal) in [
             ("TAG NO [NONEXISTENT] No such: Secret", Refusal::NoFolder),
             ("TAG NO [CANNOT] Invalid name: Secret", Refusal::NoFolder),
+            ("TAG NO [TRYCREATE] No such: Secret", Refusal::NoFolder),
             (
                 "TAG NO [SERVERBUG] Secret",
                 Refusal::unavailable("refused with [SERVERBUG]"),
