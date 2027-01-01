@@ -60,6 +60,7 @@ export interface Box {
 export class FakeMail {
   signedIn = false;
   pageSize = 50;
+  number = BOX;
   reloadOnce = false;
   letterStyle = '';
   refuseSignIn: Refusal | null = null;
@@ -119,11 +120,11 @@ export class FakeMail {
   }
 
   tell(folder: string): void {
-    this.emit({ box: BOX, folder });
+    this.emit({ box: this.number, folder });
   }
 
   poll(): void {
-    this.emit({ box: BOX, poll: true });
+    this.emit({ box: this.number, poll: true });
   }
 
   holdActs(): () => void {
@@ -221,22 +222,22 @@ export class FakeMail {
     } else if (!this.signedIn) {
       this.refuse(response, { code: 'signed_out' });
     } else if (path === 'me') {
-      this.send(response, 'Me', { address: ADDRESS, box: BOX });
+      this.send(response, 'Me', { address: ADDRESS, box: this.number });
     } else if (path === 'events') {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.write(':\n\n');
       this.streams.add(response);
       response.on('close', () => this.streams.delete(response));
-    } else if (path === `m/${BOX}/folders`) {
+    } else if (path === `m/${this.number}/folders`) {
       this.send(response, 'Folders', { folders: this.counted() });
-    } else if (path === `m/${BOX}/letters`) {
+    } else if (path === `m/${this.number}/letters`) {
       this.page(response, query);
-    } else if (path === `m/${BOX}/letters/changes`) {
+    } else if (path === `m/${this.number}/letters/changes`) {
       this.changes(response, query);
-    } else if (path === `m/${BOX}/letters/act`) {
+    } else if (path === `m/${this.number}/letters/act`) {
       await this.gate;
       this.act(response, body);
-    } else if (path === `m/${BOX}/letter/body`) {
+    } else if (path === `m/${this.number}/letter/body`) {
       this.body(response, query);
     } else {
       this.refuse(response, { code: 'not_found' });
@@ -256,7 +257,7 @@ export class FakeMail {
       this.refuse(response, { code: 'sign_in_failed' });
     } else {
       this.signedIn = true;
-      this.send(response, 'Me', { address: ADDRESS, box: BOX });
+      this.send(response, 'Me', { address: ADDRESS, box: this.number });
     }
   }
 

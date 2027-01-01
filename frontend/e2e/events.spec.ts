@@ -1,7 +1,7 @@
 import { expect, Page } from '@playwright/test';
 import { inbox, letter } from './data';
 import { FakeMail } from './fake-mail';
-import { enter, folder, openLetter, row, rows, test } from './fixtures';
+import { chooseFolder, enter, folder, openLetter, row, rows, test } from './fixtures';
 
 const news = letter({
   uid: 9,
@@ -47,6 +47,17 @@ test('reads a folder that was made anew from its start', async ({ page, mail }) 
   await expect(rows(page)).toHaveCount(1);
   await expect(row(page, news.subject)).toBeVisible();
   await expect(page.getByTestId('letter')).toHaveCount(0);
+});
+
+test('asks who is signed in when the number of its mailbox is unknown', async ({ page, mail }) => {
+  await listening(page, mail);
+  mail.number = '200';
+  await chooseFolder(page, 'Archive');
+  await expect
+    .poll(() => mail.requests.some((each) => each.path.startsWith('/api/m/200/letters?')))
+    .toBe(true);
+  await expect(rows(page).first()).toBeVisible();
+  expect(mail.requests.filter((each) => each.path === '/api/me')).toHaveLength(2);
 });
 
 test('asks by itself once a minute when nobody watches the mailbox', async ({ page, mail }) => {

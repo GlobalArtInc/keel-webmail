@@ -13,8 +13,11 @@ export class Session {
   readonly me = signal<Me | null>(null);
   readonly ended = signal(false);
 
+  private checked: string | null = null;
+
   constructor() {
     this.api.lost.subscribe(() => this.expire());
+    this.api.unknownBox.subscribe((box) => this.check(box));
   }
 
   async restore(): Promise<void> {
@@ -35,6 +38,15 @@ export class Session {
   async signOut(): Promise<void> {
     await this.api.signOut();
     this.leave();
+  }
+
+  private check(box: string): void {
+    if (this.state() !== 'in' || this.me()?.box !== box || this.checked === box) {
+      return;
+    }
+    this.checked = box;
+    history.replaceState(null, '');
+    void this.restore();
   }
 
   private expire(): void {

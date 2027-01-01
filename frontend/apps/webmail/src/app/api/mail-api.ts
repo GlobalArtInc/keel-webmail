@@ -16,6 +16,7 @@ export interface ChangesQuery {
 @Injectable({ providedIn: 'root' })
 export class MailApi {
   readonly lost = new Subject<void>();
+  readonly unknownBox = new Subject<string>();
 
   me(): Promise<Me> {
     return this.read<Me>('api/me');
@@ -109,6 +110,10 @@ export class MailApi {
     const error = await failureOf(response);
     if (error.code === 'signed_out') {
       this.lost.next();
+    }
+    const box = /^api\/m\/([^/]+)\//.exec(path)?.[1];
+    if (error.code === 'not_found' && box !== undefined) {
+      this.unknownBox.next(decodeURIComponent(box));
     }
     throw error;
   }
