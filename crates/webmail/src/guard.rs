@@ -219,7 +219,7 @@ impl<K: Clone + Eq + Hash> Counter<K> {
                 (rank, entry.failures.back().copied(), key.clone())
             })
             .collect();
-        ranks.sort_unstable_by(|one, other| (one.0, one.1).cmp(&(other.0, other.1)));
+        ranks.sort_unstable_by_key(|(rank, last, _)| (*rank, *last));
         for (_, _, key) in ranks.into_iter().take(self.most.div_ceil(8)) {
             self.entries.remove(&key);
         }

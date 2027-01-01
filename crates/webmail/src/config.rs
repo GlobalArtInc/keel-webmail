@@ -98,7 +98,7 @@ impl TryFrom<String> for BasePath {
             Ok(Self(text))
         } else {
             Err(
-                "a base path is / or a path such as /webmail, of letters, digits, - and _, without a slash at the end",
+                "base_path is / or a path such as /webmail, of letters, digits, - and _, without a slash at the end",
             )
         }
     }
