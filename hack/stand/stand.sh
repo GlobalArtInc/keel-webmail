@@ -141,6 +141,7 @@ same "no session was left by them" "$(sessions)" 0
 same "the right password signs in" "$(sign_in one anna@example.org "$RIGHT") $(body one)" \
   '200 {"address":"anna@example.org"}'
 one=$(jar one)
+echo "     signed in after: $(cat "$WORK/one.time")"
 same "the failures before it do not slow it" "$(awk '{ print ($1 < 2) ? "fast" : "slow" }' "$WORK/one.time")" fast
 same "the cookie keeps to the host" \
   "$(grep -ci '^set-cookie: __Host-keel_mail=.*; Path=/; Secure; HttpOnly; SameSite=Strict' "$WORK/one.headers")" 1

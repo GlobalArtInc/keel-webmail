@@ -6,7 +6,7 @@ binary=$(realpath "$1")
 cd "$(dirname "$0")"
 
 docker build --quiet --tag keel-webmail-stand . >/dev/null
-docker run --rm \
+docker run --rm --ulimit nofile=65535:65535 \
   --cap-add SYS_ADMIN --cap-add SYS_PTRACE --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --volume "$binary:/stand/keel-webmail:ro" \
   keel-webmail-stand
