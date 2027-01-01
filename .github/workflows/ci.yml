@@ -80,7 +80,9 @@ jobs:
 
       - name: Advisories and licences
         if: ${{ !cancelled() }}
-        run: cargo deny --locked check advisories licenses
+        run: |
+          cargo deny --locked check advisories licenses
+          cargo deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check advisories licenses
 
   test:
     name: tests

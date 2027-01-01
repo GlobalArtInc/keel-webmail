@@ -137,6 +137,7 @@ mod tests {
     use super::*;
     use crate::address::Address;
     use crate::secret::Secret;
+    use crate::secret::testing::{RIGHT, WRONG};
     use crate::source::testing::Counted;
     use crate::source::{Mailbox, Place, Source};
 
@@ -163,9 +164,10 @@ mod tests {
             self.most.fetch_max(open, Ordering::SeqCst);
             sleep(LONG).await;
             self.open.fetch_sub(1, Ordering::SeqCst);
-            match password.reveal() {
-                "right" => Ok(Box::new(Counted::new(Arc::default(), place))),
-                _ => Err(Refusal::Denied),
+            if password.reveal() == RIGHT.as_str() {
+                Ok(Box::new(Counted::new(Arc::default(), place)))
+            } else {
+                Err(Refusal::Denied)
             }
         }
     }
@@ -208,12 +210,12 @@ mod tests {
     async fn a_passed_check_holds_for_its_time_until_it_is_forgotten() {
         let (source, checks) = bench(8);
         let asked = || source.asked.load(Ordering::SeqCst);
-        let own = session(1, "right");
+        let own = session(1, &RIGHT);
         for _ in 0..3 {
             check(&checks, &own).await.unwrap();
         }
         assert_eq!(asked(), 1);
-        check(&checks, &session(2, "right")).await.unwrap();
+        check(&checks, &session(2, &RIGHT)).await.unwrap();
         assert_eq!(asked(), 2);
         advance(FRESH).await;
         check(&checks, &own).await.unwrap();
@@ -227,7 +229,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn checks_of_one_session_at_one_time_become_one() {
-        for (password, outcome) in [("right", Ok(())), ("wrong", Err(Refusal::Denied))] {
+        for (password, outcome) in [(&RIGHT, Ok(())), (&WRONG, Err(Refusal::Denied))] {
             let (source, checks) = bench(8);
             let same = (0..10).map(|_| session(1, password)).collect();
             assert_eq!(all(&checks, same).await, vec![outcome.clone(); 10]);
@@ -238,7 +240,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refusal_is_not_remembered() {
         let (source, checks) = bench(8);
-        let own = session(1, "wrong");
+        let own = session(1, &WRONG);
         for _ in 0..2 {
             assert_eq!(check(&checks, &own).await, Err(Refusal::Denied));
         }
@@ -248,10 +250,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_mailbox_has_four_checks_at_a_time() {
         let (source, checks) = bench(64);
-        let many = (0..12).map(|name| session(name, "right")).collect();
+        let many = (0..12).map(|name| session(name, &RIGHT)).collect();
         assert!(all(&checks, many).await.iter().all(Result::is_ok));
         assert_eq!(source.most.load(Ordering::SeqCst), TURNS);
-        let more = (100..140).map(|name| session(name, "right")).collect();
+        let more = (100..140).map(|name| session(name, &RIGHT)).collect();
         let outcomes = all(&checks, more).await;
         assert!(matches!(outcomes[39], Err(Refusal::Unavailable(_))));
     }
@@ -260,7 +262,7 @@ mod tests {
     async fn the_memory_of_checks_is_bounded() {
         let (_, checks) = bench(4);
         for name in 0..20 {
-            check(&checks, &session(name, "right")).await.unwrap();
+            check(&checks, &session(name, &RIGHT)).await.unwrap();
             assert!(checks.hold().sessions.len() <= 4);
         }
     }

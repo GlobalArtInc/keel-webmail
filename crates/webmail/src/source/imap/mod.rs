@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use tokio::net::UnixStream;
 use tokio::time::{Instant, timeout};
 
-use self::letter::{letter, uid};
+use self::letter::{FIELD_BYTES, fill, uid};
 use self::listing::Listing;
 use self::meter::Metered;
 use self::quote::plain;
@@ -32,6 +32,8 @@ pub(crate) use self::quote::quoted;
 
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
 const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
+const ABOUT: &str = "UID FLAGS INTERNALDATE RFC822.SIZE";
+const FIELDS: [&str; 3] = ["FROM", "TO", "SUBJECT"];
 const LIST: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))";
 
 pub(crate) struct Imap {
@@ -281,22 +283,30 @@ impl Mailbox for Open {
             return Ok(page);
         }
         let low = high.saturating_sub(PAGE - 1).max(1);
-        let structure = match detail {
-            Detail::Whole => " BODYSTRUCTURE",
-            Detail::WithoutStructure => "",
-        };
-        let fetch =
-            format!("FETCH {low}:{high} (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE{structure})");
-        let mut letters = BTreeMap::new();
-        self.ask(&fetch, |line, response| {
-            if let Response::Fetch(number, attributes) = response
-                && (low..=high).contains(number)
-                && let Some(letter) = letter(line, attributes)
-            {
-                letters.insert(*number, letter);
+        let asked = match detail {
+            Detail::Whole => vec![format!("{ABOUT} ENVELOPE BODYSTRUCTURE")],
+            Detail::Bounded => {
+                let fields = FIELDS.map(|field| {
+                    format!("UID BODY.PEEK[HEADER.FIELDS ({field})]<0.{FIELD_BYTES}>")
+                });
+                [ABOUT.to_owned()].into_iter().chain(fields).collect()
             }
-        })
-        .await?;
+        };
+        let mut letters = BTreeMap::<u32, Letter>::new();
+        for items in asked {
+            self.ask(
+                &format!("FETCH {low}:{high} ({items})"),
+                |line, response| {
+                    if let Response::Fetch(number, attributes) = response
+                        && (low..=high).contains(number)
+                    {
+                        fill(letters.entry(*number).or_default(), line, attributes);
+                    }
+                },
+            )
+            .await?;
+        }
+        letters.retain(|_, letter| letter.uid != 0);
         if low > 1 {
             let uid = match letters.get(&low) {
                 Some(letter) => letter.uid,
@@ -415,7 +425,7 @@ mod tests {
     use tokio::net::UnixListener;
 
     use super::*;
-    use crate::source::{Places, TextPart};
+    use crate::source::{Flag, Person, Places, TextPart};
 
     async fn place() -> Place {
         let places = Places::new(NonZeroUsize::MIN);
@@ -687,6 +697,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bounded_page_keeps_every_letter_whatever_is_known_of_it() {
+        let mut open = opened(|command| {
+            let field = |number: u32, name: &str, text: &str| {
+                let length = text.len();
+                format!(
+                    "* {number} FETCH (BODY[HEADER.FIELDS ({name})]<0> {{{length}}}\r\n{text})\r\n"
+                )
+            };
+            let answer = match command {
+                "EXAMINE \"INBOX\"" => "* 52 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\n".to_owned(),
+                "FETCH 3:52 (UID FLAGS INTERNALDATE RFC822.SIZE)" => {
+                    "* 3 FETCH (UID 30 RFC822.SIZE 10)\r\n* 4 FETCH (FLAGS (\\Seen))\r\n\
+                     * 4 FETCH (UID 40 RFC822.SIZE 20)\r\n* 5 FETCH (FLAGS (\\Seen))\r\n"
+                        .to_owned()
+                }
+                "FETCH 3:52 (UID BODY.PEEK[HEADER.FIELDS (FROM)]<0.8192>)" => {
+                    field(4, "FROM", "From: Anna <anna@example.org>\r\n\r\n")
+                }
+                "FETCH 3:52 (UID BODY.PEEK[HEADER.FIELDS (TO)]<0.8192>)" => {
+                    field(4, "TO", "To: boris@example.org\r\n\r\n")
+                }
+                "FETCH 3:52 (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)]<0.8192>)" => {
+                    field(4, "SUBJECT", "Subject: Hi\r\n\r\n")
+                        + "* 3 FETCH (UID 30 BODY[HEADER.FIELDS (SUBJECT)]<0> NIL)\r\n"
+                }
+                other => panic!("{other}"),
+            };
+            answer + "TAG OK done\r\n"
+        })
+        .await;
+        let page = open.page(&inbox(), None, Detail::Bounded).await.unwrap();
+        assert_eq!(page.next, cursor(30));
+        let person = |name: &str, address: &str| Person {
+            name: name.to_owned(),
+            address: address.to_owned(),
+        };
+        let known = Letter {
+            uid: 40,
+            flags: vec![Flag::Seen],
+            from: Some(person("Anna", "anna@example.org")),
+            to: vec![person("", "boris@example.org")],
+            subject: "Hi".to_owned(),
+            size: 20,
+            ..Letter::default()
+        };
+        let unknown = Letter {
+            uid: 30,
+            size: 10,
+            ..Letter::default()
+        };
+        assert_eq!(page.letters, [known, unknown]);
+    }
+
+    #[tokio::test]
     async fn an_answer_without_an_end_is_not_read_forever() {
         let line = format!("* OK {}\r\n", "a".repeat(1000));
         let flood = line.repeat(meter::ANSWER_MAX / line.len() + 2);
@@ -713,19 +777,16 @@ mod tests {
         .await;
         let mut letters = Vec::new();
         for (uid, path) in [(5, Some("1")), (6, Some("1.2")), (7, Some("1")), (8, None)] {
-            let line = format!("* 1 FETCH (UID {uid} {EMPTY})\r\n");
-            let (_, response) = Response::parse(line.as_bytes()).unwrap();
-            let Response::Fetch(_, attributes) = response else {
-                panic!("not a letter");
-            };
-            let mut letter = letter(line.as_bytes(), &attributes).unwrap();
-            letter.text = path.map(|path| TextPart {
-                path: path.to_owned(),
-                encoding: Encoding::None,
-                charset: String::new(),
-                is_html: false,
+            letters.push(Letter {
+                uid,
+                text: path.map(|path| TextPart {
+                    path: path.to_owned(),
+                    encoding: Encoding::None,
+                    charset: String::new(),
+                    is_html: false,
+                }),
+                ..Letter::default()
             });
-            letters.push(letter);
         }
         open.text_start(&mut letters).await.unwrap();
         let starts: Vec<_> = letters.iter().map(|one| one.start.as_str()).collect();

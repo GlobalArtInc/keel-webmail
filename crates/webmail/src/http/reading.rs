@@ -116,8 +116,8 @@ async fn page(
         }
         match app.connections.settle(lease, outcome) {
             Some(Err(Refusal::Unreadable)) if detail == Detail::Whole => {
-                tracing::warn!("a page is read again without the structure of its letters");
-                detail = Detail::WithoutStructure;
+                tracing::warn!("a page is read again with a bounded part of its headers");
+                detail = Detail::Bounded;
             }
             Some(outcome) => return outcome,
             None => {}

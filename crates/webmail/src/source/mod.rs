@@ -100,7 +100,7 @@ pub(crate) struct Person {
     pub(crate) address: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Letter {
     pub(crate) uid: u32,
@@ -128,7 +128,7 @@ pub(crate) struct Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail {
     Whole,
-    WithoutStructure,
+    Bounded,
 }
 
 #[async_trait]

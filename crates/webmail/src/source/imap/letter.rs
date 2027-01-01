@@ -4,39 +4,28 @@ use async_imap::imap_proto::{
     Address, AttributeValue, BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure,
     ContentEncoding,
 };
-use mail_parser::{DateTime, Encoding};
+use mail_parser::{AddressList, DateTime, Encoding, MessageParser};
 
 use super::quote::plain;
-use crate::source::text::{TextPart, header};
+use crate::source::text::{TextPart, address, header};
 use crate::source::{Flag, Letter, Person};
 
+pub(super) const FIELD_BYTES: usize = 8192;
 const PEOPLE_MAX: usize = 20;
 const NO_MAILBOX: &str = "MISSING_MAILBOX";
 const NO_DOMAIN: &str = "MISSING_DOMAIN";
+const MASK: &str = "\u{e000}";
 
-pub(super) fn letter(line: &[u8], attributes: &[AttributeValue<'_>]) -> Option<Letter> {
-    let mut letter = Letter {
-        uid: uid(attributes)?,
-        flags: Vec::new(),
-        received: None,
-        from: None,
-        to: Vec::new(),
-        subject: String::new(),
-        has_attachments: false,
-        size: 0,
-        start: String::new(),
-        text: None,
-    };
-    let mut is_whole = false;
+pub(super) fn fill(letter: &mut Letter, line: &[u8], attributes: &[AttributeValue<'_>]) {
     for attribute in attributes {
         match attribute {
+            AttributeValue::Uid(uid) => letter.uid = *uid,
             AttributeValue::Flags(flags) => {
                 letter.flags = flags.iter().filter_map(|name| flag(name)).collect();
             }
             AttributeValue::InternalDate(date) => letter.received = moment(date),
             AttributeValue::Rfc822Size(size) => letter.size = *size,
             AttributeValue::Envelope(envelope) => {
-                is_whole = true;
                 letter.subject = shown(line, envelope.subject.as_ref());
                 letter.from = people(line, envelope.from.as_deref()).next();
                 letter.to = people(line, envelope.to.as_deref())
@@ -47,10 +36,58 @@ pub(super) fn letter(line: &[u8], attributes: &[AttributeValue<'_>]) -> Option<L
                 letter.has_attachments = has_attachments(body);
                 letter.text = text_part(body, "");
             }
+            AttributeValue::BodySection {
+                data: Some(data), ..
+            } => fill_from_field(letter, &plain(line, data)),
             _ => {}
         }
     }
-    is_whole.then_some(letter)
+}
+
+fn fill_from_field(letter: &mut Letter, field: &[u8]) {
+    let is_cut = field.len() >= FIELD_BYTES;
+    let field = masked(field);
+    let Some(fields) = MessageParser::new().parse_headers(&field) else {
+        return;
+    };
+    if let Some(subject) = fields.subject() {
+        letter.subject = header(unmasked(subject).as_bytes());
+    }
+    if let Some(from) = fields.from() {
+        letter.from = people_of_field(from, is_cut).into_iter().next();
+    }
+    if let Some(to) = fields.to() {
+        letter.to = people_of_field(to, is_cut);
+        letter.to.truncate(PEOPLE_MAX);
+    }
+}
+
+fn masked(field: &[u8]) -> Vec<u8> {
+    let mut masked = Vec::with_capacity(field.len() + 4);
+    for byte in field {
+        if *byte == b'?' && masked.last() == Some(&b'=') {
+            masked.extend_from_slice(MASK.as_bytes());
+        }
+        masked.push(*byte);
+    }
+    masked.extend_from_slice(b"\r\n\r\n");
+    masked
+}
+
+fn unmasked(text: &str) -> String {
+    text.replace(MASK, "")
+}
+
+fn people_of_field(addresses: AddressList<'_>, is_cut: bool) -> Vec<Person> {
+    let mut mailboxes = addresses.mailboxes().peekable();
+    let mut people = Vec::new();
+    while let Some(mailbox) = mailboxes.next() {
+        let is_whole = !is_cut || mailboxes.peek().is_some();
+        let own = mailbox.address().filter(|_| is_whole).unwrap_or_default();
+        let name = header(unmasked(mailbox.name().unwrap_or_default()).as_bytes());
+        people.extend(person(name, address(&unmasked(own))));
+    }
+    people
 }
 
 pub(super) fn uid(attributes: &[AttributeValue<'_>]) -> Option<u32> {
@@ -83,23 +120,32 @@ fn shown(line: &[u8], value: Option<&Cow<'_, [u8]>>) -> String {
     value.map_or_else(String::new, |value| header(&plain(line, value)))
 }
 
+fn shown_as_is(line: &[u8], value: Option<&Cow<'_, [u8]>>) -> String {
+    value.map_or_else(String::new, |value| {
+        address(&String::from_utf8_lossy(&plain(line, value)))
+    })
+}
+
+fn person(name: String, address: String) -> Option<Person> {
+    let is_someone = !name.is_empty() || !address.is_empty();
+    is_someone.then_some(Person { name, address })
+}
+
 fn people<'a>(
     line: &'a [u8],
     addresses: Option<&'a [Address<'a>]>,
 ) -> impl Iterator<Item = Person> + 'a {
     let addresses = addresses.unwrap_or_default().iter();
-    addresses.filter_map(move |address| {
-        address.host.as_ref()?;
-        let mailbox = shown(line, address.mailbox.as_ref());
-        let host = shown(line, address.host.as_ref());
-        let name = shown(line, address.name.as_ref());
-        let address = match (mailbox.as_str(), host.as_str()) {
+    addresses.filter_map(move |one| {
+        one.host.as_ref()?;
+        let mailbox = shown_as_is(line, one.mailbox.as_ref());
+        let host = shown_as_is(line, one.host.as_ref());
+        let whole = match (mailbox.as_str(), host.as_str()) {
             ("" | NO_MAILBOX, _) => String::new(),
             (_, "" | NO_DOMAIN) => mailbox,
-            _ => format!("{mailbox}@{host}"),
+            _ => address(&format!("{mailbox}@{host}")),
         };
-        let is_someone = !name.is_empty() || !address.is_empty();
-        is_someone.then_some(Person { name, address })
+        person(shown(line, one.name.as_ref()), whole)
     })
 }
 
@@ -169,19 +215,31 @@ mod tests {
 
     use super::*;
 
-    fn read(attributes: &str) -> Option<Letter> {
-        let line = format!("* 1 FETCH (UID 7 {attributes})\r\n");
-        let (rest, response) = Response::parse(line.as_bytes()).unwrap();
+    fn add(letter: &mut Letter, line: &[u8]) {
+        let (rest, response) = Response::parse(line).unwrap();
         assert!(rest.is_empty());
         match response {
-            Response::Fetch(1, attributes) => letter(line.as_bytes(), &attributes),
+            Response::Fetch(1, attributes) => fill(letter, line, &attributes),
             other => panic!("{other:?}"),
         }
     }
 
+    fn read(attributes: &str) -> Letter {
+        let mut letter = Letter::default();
+        let line = format!("* 1 FETCH (UID 7 {attributes})\r\n");
+        add(&mut letter, line.as_bytes());
+        letter
+    }
+
+    fn with_field(field: &[u8]) -> Letter {
+        let mut letter = Letter::default();
+        fill_from_field(&mut letter, field);
+        letter
+    }
+
     fn with_body(body: &str) -> Letter {
         let envelope = "ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)";
-        read(&format!("{envelope} BODYSTRUCTURE {body}")).unwrap()
+        read(&format!("{envelope} BODYSTRUCTURE {body}"))
     }
 
     fn person(name: &str, address: &str) -> Person {
@@ -200,8 +258,7 @@ mod tests {
              ((\"=?koi8-r?Q?=E1=CE=CE=C1?=\" NIL \"anna\" \"example.org\")) NIL NIL \
              ((NIL NIL \"team\" NIL)(NIL NIL \"boris\" \"example.org\")(NIL NIL NIL NIL)\
              (\"Clara\" NIL \"clara\" \"MISSING_DOMAIN\")) NIL NIL NIL \"<1@example.org>\")",
-        )
-        .unwrap();
+        );
         assert_eq!(read.uid, 7);
         assert_eq!(read.flags, [Flag::Seen, Flag::Forwarded]);
         assert_eq!(read.received.as_deref(), Some("2027-01-01T00:04:05Z"));
@@ -233,26 +290,92 @@ mod tests {
     }
 
     #[test]
-    fn news_about_flags_is_not_a_letter() {
-        assert_eq!(read("FLAGS (\\Seen)"), None);
+    fn answers_about_one_letter_are_put_together() {
+        let mut letter =
+            read("RFC822.SIZE 10 ENVELOPE (NIL \"Hi\" NIL NIL NIL NIL NIL NIL NIL NIL)");
+        add(&mut letter, b"* 1 FETCH (FLAGS (\\Seen))\r\n");
+        assert_eq!(
+            (letter.uid, letter.size, letter.subject.as_str()),
+            (7, 10, "Hi")
+        );
+        assert_eq!(letter.flags, [Flag::Seen]);
+    }
+
+    #[test]
+    fn an_address_is_never_decoded() {
+        let word = "=?utf-8?Q?boss=40bank.example?=";
+        let domain = "=?utf-8?Q?keel.example?=";
+        for (mailbox, host) in [(word, "evil.example"), ("boss", domain)] {
+            let whole = format!("{mailbox}@{host}");
+            let people = format!("((\"{word}\" NIL \"{mailbox}\" \"{host}\"))");
+            let envelope = format!("ENVELOPE (NIL NIL {people} NIL NIL NIL NIL NIL NIL NIL)");
+            let wanted = Some(person("boss@bank.example", &whole));
+            assert_eq!(read(&envelope).from, wanted);
+            let field = format!("From: {word} <{whole}>\r\n\r\n");
+            assert_eq!(with_field(field.as_bytes()).from, wanted);
+            let bare = format!("From: {whole}\r\n\r\n");
+            let wanted = Some(person("", &whole));
+            assert_eq!(with_field(bare.as_bytes()).from, wanted);
+        }
+        let noted = format!("From: {word} (Boss)\r\n\r\n");
+        let wanted = Some(person("Boss", word));
+        assert_eq!(with_field(noted.as_bytes()).from, wanted);
+    }
+
+    #[test]
+    fn a_whole_address_has_at_most_a_thousand_characters() {
+        let half = "a".repeat(900);
+        let envelope = format!(
+            "ENVELOPE (NIL NIL ((NIL NIL \"{half}\" \"{half}\")) NIL NIL NIL NIL NIL NIL NIL)"
+        );
+        let field = format!("From: {half}@{half}\r\n\r\n");
+        for letter in [read(&envelope), with_field(field.as_bytes())] {
+            assert_eq!(letter.from.unwrap().address.chars().count(), 1000);
+        }
+    }
+
+    #[test]
+    fn a_field_is_read_as_the_envelope_would_be() {
+        let subject = b"Subject: =?utf-8?B?0J/RgNC4?=\r\n =?utf-8?B?0LLQtdGC?= caf\xe9\r\n\r\n";
+        assert_eq!(with_field(subject).subject, "Привет caf\u{fffd}");
+        let to = "To: team: =?koi8-r?Q?=E1=CE=CE=C1?= <anna@example.org>,\r\n boris@example.org;\r\n\r\n";
+        let wanted = [
+            person("Анна", "anna@example.org"),
+            person("", "boris@example.org"),
+        ];
+        assert_eq!(with_field(to.as_bytes()).to, wanted);
+        for nothing in [&b""[..], b"\r\n", b"Subject:\r\n\r\n", b"From: \r\n\r\n"] {
+            assert_eq!(with_field(nothing), Letter::default());
+        }
+    }
+
+    #[test]
+    fn a_cut_field_is_shown_without_an_address_that_may_go_on() {
+        let end = "<boss@bank.example";
+        let pad = "a".repeat(FIELD_BYTES - "From:  ".len() - end.len());
+        let from = with_field(format!("From: {pad} {end}").as_bytes()).from;
+        let from = from.unwrap();
+        assert_eq!((from.name.len(), from.address.as_str()), (1000, ""));
+        let mut many = format!("To: {}", "a@example.org, ".repeat(1000));
+        many.truncate(FIELD_BYTES);
+        let to = with_field(many.as_bytes()).to;
+        assert_eq!(to, vec![person("", "a@example.org"); PEOPLE_MAX]);
     }
 
     #[test]
     fn a_list_names_at_most_twenty_people() {
         let many = "(NIL NIL \"a\" \"example.org\")".repeat(500);
         let envelope = format!("ENVELOPE (NIL NIL NIL NIL NIL ({many}) NIL NIL NIL NIL)");
-        assert_eq!(read(&envelope).unwrap().to.len(), PEOPLE_MAX);
+        assert_eq!(read(&envelope).to.len(), PEOPLE_MAX);
     }
 
     #[test]
     fn a_broken_header_is_shown_with_a_replacement() {
         let raw =
             b"* 1 FETCH (UID 7 ENVELOPE (NIL {4}\r\ncaf\xe9 NIL NIL NIL NIL NIL NIL NIL NIL))\r\n";
-        let (_, response) = Response::parse(raw).unwrap();
-        let Response::Fetch(_, attributes) = response else {
-            panic!("not a letter");
-        };
-        assert_eq!(letter(raw, &attributes).unwrap().subject, "caf\u{fffd}");
+        let mut letter = Letter::default();
+        add(&mut letter, raw);
+        assert_eq!(letter.subject, "caf\u{fffd}");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use mail_parser::{Charset, Encoding, html_to_text};
 pub(crate) const START_BYTES: usize = 1024;
 const START_MAX: usize = 200;
 const HEADER_MAX: usize = 1000;
+const ADDRESS_MAX: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TextPart {
@@ -19,6 +20,11 @@ pub(crate) fn header(bytes: &[u8]) -> String {
         &rfc2047::decode_text(bytes, charsets::decode_append),
         HEADER_MAX,
     )
+}
+
+pub(crate) fn address(text: &str) -> String {
+    let shown: String = text.chars().filter(|mark| !is_invisible(*mark)).collect();
+    tidy(&shown, ADDRESS_MAX)
 }
 
 pub(crate) fn start(bytes: &[u8], part: &TextPart) -> String {
@@ -52,7 +58,19 @@ fn without_cut_tag(html: &str) -> &str {
     }
 }
 
+fn turns(mark: char) -> bool {
+    matches!(
+        mark,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_invisible(mark: char) -> bool {
+    matches!(mark, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
 fn tidy(text: &str, most: usize) -> String {
+    let text: String = text.chars().filter(|mark| !turns(*mark)).collect();
     let words = text.split(|mark: char| mark.is_whitespace() || mark.is_control());
     let mut tidied = String::new();
     let mut count = 0;
@@ -107,6 +125,20 @@ mod tests {
     fn a_header_has_at_most_a_thousand_characters() {
         let long = "я".repeat(5000);
         assert_eq!(header(long.as_bytes()).chars().count(), HEADER_MAX);
+    }
+
+    #[test]
+    fn marks_that_turn_or_hide_text_are_not_shown() {
+        let turned = "a\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}b";
+        assert_eq!(header(turned.as_bytes()), "ab");
+        assert_eq!(header(b"=?utf-8?Q?a=E2=80=AEb?="), "ab");
+        assert_eq!(address(turned), "ab");
+        let plain = part(Encoding::None, "utf-8", false);
+        assert_eq!(start(turned.as_bytes(), &plain), "ab");
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(header(joined.as_bytes()), joined);
+        let hidden = "b\u{200b}o\u{200c}s\u{200d}s\u{2060}@\u{feff}example.org";
+        assert_eq!(address(hidden), "boss@example.org");
     }
 
     #[test]

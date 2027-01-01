@@ -110,14 +110,19 @@ after it, and is `null` on the last one. It names a letter, not a position, so l
 go in between neither repeat nor hide another one. `highestModSeq` is a string, since it may not fit
 the numbers of a browser. It is never ahead of the letters beside it.
 
-`subject`, `name` and `address` are text of up to 1000 characters, decoded from RFC 2047; what cannot
-be decoded is shown as U+FFFD. `to` names 20 people at most. `start` is up to 200 characters of the
+`subject`, `name` and `address` are text of up to 1000 characters. `subject` and `name` are decoded
+from RFC 2047, and what cannot be decoded is shown as U+FFFD. `address` is never decoded: an encoded
+word in it is shown as it came. Marks that turn the direction of text are left out everywhere, and
+invisible ones out of `address` too. `to` names 20 people at most. `start` is up to 200 characters of the
 first 1024 bytes of the text, and of HTML only the words. All of them are words of a stranger: text,
 never markup.
 
 An answer of the mail server over 2 MiB, or one that is not understood, breaks the connection. A page
-is then read once more without the structure of its letters: `start` is empty and `hasAttachments` is
-`false` on that page, but one hostile letter does not hide the others.
+is then read once more by parts whose length is bounded in advance: of `From`, `To` and `Subject` only
+the first 8 KiB of each. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
+shown as far as it goes, and an address that the cut may have shortened is left out. A letter without
+readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
+the others nor the next page.
 
 ## Connections
 

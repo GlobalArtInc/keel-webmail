@@ -198,7 +198,7 @@ same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 20
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
 
 mailbox "$READER" "$RIGHT"
-doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Deep Big
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Big
 seed "" 1 120
 same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
 reader=$(jar reader)
@@ -269,13 +269,35 @@ perl -e '
   my $wide = "From: w\@example.org\r\nSubject: wide\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n";
   $wide .= "--b\r\nContent-Type: image/png; name=\"" . ("n" x 900) . "\"\r\n\r\nx\r\n" for 1 .. 5000;
   letter("Hostile", 1, $wide);
+  my $rest = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: image/png\r\n\r\nx\r\n--b--\r\n";
+  my $crowd = join(",\r\n ", (join(",", ("a\@b") x 20)) x 1500);
+  my $novel = join("\r\n ", (join(" ", ("word") x 20)) x 1000);
+  for my $number (1001 .. 1060) {
+    my $plain = "From: Boris <boris\@example.org>\r\nSubject: Letter $number\r\n$rest";
+    letter("Crowd", $number, $number != 1040 ? $plain :
+      "From: Mallory <m\@example.org>,\r\n $crowd\r\nTo: $crowd\r\nCc: $crowd\r\nBcc: $crowd\r\nSubject: crowd\r\n$rest");
+    letter("Novel", $number, $number < 1031 || $number > 1055 ? $plain :
+      "From: Boris <boris\@example.org>\r\nSubject: $novel\r\n$rest");
+  }
 ' "/var/vmail/$READER"
 chown -R vmail:vmail "/var/vmail/$READER"
 same "letters nested deeply or broken do not stop a page" \
   "$(letters deep Deep) $(field deep '[.letters[].subject] | join("|")')" '200 |caf� \ "q"|deep'
 same "a letter with a structure too long to read is still shown" \
-  "$(letters hostile Hostile) $(field hostile '.letters[0].subject')" "200 wide"
+  "$(letters hostile Hostile) $(field hostile '.letters[0] | "\(.subject) \(.hasAttachments)"')" "200 wide false"
 echo "     it took: $(cat "$WORK/hostile.time")"
+same "a letter with long lists of people is shown among the others" \
+  "$(letters crowd Crowd) $(field crowd '[(.letters | length), any(.letters[]; .hasAttachments), .letters[19, 20, 21].subject, .letters[20].from.address, (.letters[20].to | length)] | join("|")')" \
+  "200 50|false|Letter 1041|crowd|Letter 1039|m@example.org|20"
+same "the page after it opens" \
+  "$(letters crowd_next Crowd "$(field crowd .next)") $(field crowd_next '"\(.letters | length) \(.letters[0] | "\(.subject) \(.hasAttachments)")"')" \
+  "200 10 Letter 1010 true"
+same "a page of long subjects is shown" \
+  "$(letters novel Novel) $(field novel '[(.letters | length), any(.letters[]; .hasAttachments), ([.letters[] | select(.subject | length == 1000)] | length), .letters[0].subject] | join("|")')" \
+  "200 50|false|25|Letter 1060"
+same "the page after them opens" \
+  "$(letters novel_next Novel "$(field novel .next)") $(field novel_next '.letters | length')" "200 10"
+echo "     they took: $(cat "$WORK/crowd.time") and $(cat "$WORK/novel.time")"
 
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
@@ -291,7 +313,9 @@ ask folders "m/$box/folders" "$reader" >/dev/null
 echo "     the folders beside it: $(cat "$WORK/folders.time")"
 
 same "one connection is kept between requests" "$(connections)" 1
-doveadm kick "$READER" >/dev/null || true
+doveadm kick "$READER" >/dev/null
+sleep 1
+same "the mail server closed the connection" "$(connections)" 0
 same "a connection the mail server closed is replaced" "$(letters kicked INBOX)" 200
 same "another session does not open this mailbox" \
   "$(ask stranger "m/$box/folders" "$(jar odd)") $(body stranger)" '404 {"code":"not_found"}'
