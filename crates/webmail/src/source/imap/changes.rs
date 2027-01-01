@@ -133,6 +133,7 @@ mod tests {
 
     use super::super::tests::{inbox, mailbox, opened};
     use super::*;
+    use crate::source::Mailbox;
 
     fn since(mod_seq: u64, shown: Option<(u32, u32)>) -> Since {
         Since {

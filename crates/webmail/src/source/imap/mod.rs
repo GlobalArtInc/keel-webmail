@@ -37,6 +37,7 @@ pub(crate) use self::quote::quoted;
 
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
 const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
+const ROUNDS: usize = 3;
 const ABOUT: &str = "UID FLAGS INTERNALDATE RFC822.SIZE";
 const FIELDS: [&str; 3] = ["FROM", "TO", "SUBJECT"];
 const LIST: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))";
@@ -229,18 +230,26 @@ impl Open {
             return Ok(false);
         };
         let known = known.uid_validity;
-        let mut is_same = false;
         let status = format!("STATUS {} (UIDVALIDITY HIGHESTMODSEQ)", quoted(folder));
-        let outcome = self.ask(&status, |_, response| {
-            if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response {
-                is_same = status.contains(&StatusAttribute::UidValidity(known));
+        for _ in 0..ROUNDS {
+            let mut is_same = false;
+            let outcome = self.ask(&status, |_, response| {
+                if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response {
+                    is_same = status.contains(&StatusAttribute::UidValidity(known));
+                }
+            });
+            match outcome.await {
+                Ok(()) if is_same => {}
+                Ok(()) | Err(Refusal::NoFolder) => return Ok(false),
+                Err(refusal) => return Err(refusal),
             }
-        });
-        match outcome.await {
-            Ok(()) if is_same => self.ask("NOOP", |_, _| {}).await.map(|()| true),
-            Ok(()) | Err(Refusal::NoFolder) => Ok(false),
-            Err(refusal) => Err(refusal),
+            let mut is_news = false;
+            self.ask("NOOP", |_, _| is_news = true).await?;
+            if !is_news {
+                break;
+            }
         }
+        Ok(true)
     }
 
     async fn examine(&mut self, folder: &FolderName) -> Result<(u32, Option<u64>, u32), Refusal> {
@@ -741,9 +750,12 @@ mod tests {
             log.lock().unwrap().push(command.to_owned());
             let news = match command {
                 "STATUS \"INBOX\" (UIDVALIDITY HIGHESTMODSEQ)" => {
-                    "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n"
+                    match kept.lock().unwrap().contains(&5) {
+                        true => "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 77)\r\n",
+                        false => "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n",
+                    }
                 }
-                "NOOP" => {
+                "NOOP" if kept.lock().unwrap().contains(&5) => {
                     *kept.lock().unwrap() = vec![7, 8, 9];
                     "* 1 EXPUNGE\r\n* VANISHED 6\r\n* VANISHED (EARLIER) 1:4\r\n"
                 }
@@ -769,8 +781,8 @@ mod tests {
         assert_eq!(
             verbs,
             [
-                "EXAMINE", "FETCH", "STATUS", "NOOP", "FETCH", "EXAMINE", "FETCH", "EXAMINE",
-                "FETCH"
+                "EXAMINE", "FETCH", "STATUS", "NOOP", "STATUS", "NOOP", "FETCH", "EXAMINE",
+                "FETCH", "EXAMINE", "FETCH"
             ]
         );
     }
