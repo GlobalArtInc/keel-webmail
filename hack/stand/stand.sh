@@ -352,7 +352,7 @@ letters desk Desk >/dev/null
 validity=$(field desk .uidValidity)
 same "flags are set and removed" \
   "$(act act Desk '[1, 2, 4]' '{"flags": {"add": ["flagged", "answered", "forwarded"], "remove": ["seen"]}}') $(
-    held Desk FLAGGED ANSWERED KEYWORD '$Forwarded' UNSEEN)" "204 1 2 4"
+    held Desk FLAGGED ANSWERED KEYWORD "\$Forwarded" UNSEEN)" "204 1 2 4"
 same "letters are moved, and a repeat does no harm" \
   "$(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(act act Desk '[3, 4]' '{"move": {"to": "Archive"}}') $(
     held Desk ALL) $(held Archive ALL)" "204 204 1 2 5 6 7 8 1 2"
@@ -379,7 +379,7 @@ same "without a trash nothing is deleted" \
   "$(act act INBOX '[4]' '"delete"') $(body act) $(held INBOX UID 1:4)" '409 {"code":"no_trash"} 4'
 doveadm mailbox rename -u "$READER" Bin Trash
 since=$(field inbox .highestModSeq)
-same "what was done is told as a change" "$(changes acted INBOX "$since" 1:4) $(field acted '.vanished | join(" ")')" "200 1 2 3"
+same "what was done is told as a change" "$(changes acted INBOX "$since" 1:121) $(field acted '.vanished | join(" ")')" "200 1 2 3"
 
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
