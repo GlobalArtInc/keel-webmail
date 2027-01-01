@@ -79,6 +79,21 @@ impl fmt::Display for Digest {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::LazyLock;
+
+    use super::Token;
+
+    pub(crate) static RIGHT: LazyLock<String> = LazyLock::new(random);
+    pub(crate) static WRONG: LazyLock<String> = LazyLock::new(random);
+    pub(crate) static NEW: LazyLock<String> = LazyLock::new(random);
+
+    fn random() -> String {
+        Token::<16>::fresh().unwrap().text().to_string()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

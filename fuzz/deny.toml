@@ -1,0 +1,14 @@
+[advisories]
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is archived and no safe upgrade exists; it comes in through the YAML library, which only reads the configuration file of the administrator" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintainer and no known fault; it comes in only through async-imap, and nothing here calls it" },
+]
+
+[licenses]
+unused-allowed-license = "deny"
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+]

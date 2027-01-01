@@ -1,5 +1,6 @@
 mod cookies;
 mod listen;
+mod reading;
 mod visitor;
 pub(crate) mod wire;
 
@@ -23,10 +24,11 @@ use crate::address::Address;
 use crate::browsers::{Browser, Browsers, mark};
 use crate::checks::Checks;
 use crate::config::BasePath;
+use crate::connections::{Connections, Ticket};
 use crate::guard::{Guard, Subject};
 use crate::secret::Secret;
 use crate::session::{Session, Sessions};
-use crate::source::{Purpose, Refusal, Source};
+use crate::source::Refusal;
 pub(crate) use listen::listen;
 use visitor::{Visitor, admit};
 use wire::{Code, Failure, Me, SignIn};
@@ -39,7 +41,7 @@ pub(crate) type Shared = Arc<App>;
 
 pub(crate) struct App {
     base: BasePath,
-    source: Arc<dyn Source>,
+    connections: Arc<Connections>,
     checks: Checks,
     sessions: Arc<Sessions>,
     browsers: Arc<Browsers>,
@@ -49,7 +51,7 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(
         base: BasePath,
-        source: Arc<dyn Source>,
+        connections: Arc<Connections>,
         checks: Checks,
         sessions: Arc<Sessions>,
         browsers: Arc<Browsers>,
@@ -57,7 +59,7 @@ impl App {
     ) -> Self {
         Self {
             base,
-            source,
+            connections,
             checks,
             sessions,
             browsers,
@@ -74,29 +76,37 @@ impl App {
         Ok(done.map_err(io::Error::other)??)
     }
 
-    async fn resumed(&self, headers: &HeaderMap) -> Result<Session, Failure> {
+    async fn resumed(&self, headers: &HeaderMap) -> Result<(Session, Ticket), Failure> {
         let key = cookies::session(headers).ok_or(Code::SignedOut)?;
+        let ticket = self.connections.ticket();
         let session = self
             .stored(move |sessions, _| sessions.resume(&key))
             .await?;
-        Ok(session.ok_or(Code::SignedOut)?)
+        Ok((session.ok_or(Code::SignedOut)?, ticket))
     }
 
-    async fn judged(
+    async fn judged<T>(
         &self,
-        session: Session,
-        outcome: Result<(), Refusal>,
-    ) -> Result<Address, Failure> {
-        let address = session.address;
+        address: &Address,
+        outcome: Result<T, Refusal>,
+    ) -> Result<T, Failure> {
         match outcome {
-            Ok(()) => Ok(address),
+            Ok(done) => Ok(done),
             Err(Refusal::Denied) => {
                 tracing::warn!(mailbox = %address, "the password no longer fits, every session ends");
                 self.checks.forget_mailbox(address.digest());
-                self.stored(move |sessions, _| sessions.end_all(&address))
-                    .await?;
+                let (address, connections) = (address.clone(), self.connections.clone());
+                self.stored(move |sessions, _| {
+                    let ended = sessions.end_all(&address);
+                    connections.close_mailbox(address.digest());
+                    ended
+                })
+                .await?;
                 Err(Code::SignedOut.into())
             }
+            Err(Refusal::NoFolder) => Err(Code::NoFolder.into()),
+            Err(Refusal::FolderChanged) => Err(Code::FolderChanged.into()),
+            Err(Refusal::Unreadable) => Err(away("the answer could not be read")),
             Err(Refusal::Unavailable(reason)) => Err(away(&reason)),
         }
     }
@@ -123,6 +133,8 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/sign-out", post(sign_out))
         .route("/api/sign-out-everywhere", post(sign_out_everywhere))
         .route("/api/me", get(me))
+        .route("/api/m/{box}/folders", get(reading::folders))
+        .route("/api/m/{box}/letters", get(reading::letters))
         .method_not_allowed_fallback(wrong_method);
     let whole = if shared.base.is_root() {
         api
@@ -166,11 +178,7 @@ async fn sign_in(
         })?;
     let address = address.filter(|_| is_sendable(&form.password));
     let outcome = match &address {
-        Some(address) => {
-            app.source
-                .sign_in(address, &form.password, Purpose::SignIn)
-                .await
-        }
+        Some(address) => app.connections.sign_in(address, &form.password).await,
         None => Err(Refusal::Denied),
     };
     let (address, mailbox) = match (address, outcome) {
@@ -194,20 +202,25 @@ async fn sign_in(
     }
     let browser = browser.map_or_else(Browser::fresh, Ok)?;
     let remember = form.remember;
-    let me = Me {
-        address: address.to_string(),
-    };
-    let (key, browser) = app
+    let mailbox = address.to_string();
+    let connections = app.connections.clone();
+    let (key, number, browser) = app
         .stored(move |sessions, browsers| {
-            let key = sessions.begin(&address, &form.password, remember)?;
+            let (key, number) = sessions.begin(&address, &form.password, remember)?;
             browsers.remember(&browser, &address)?;
-            if let Some(former) = former {
-                sessions.end(&former)?;
+            if let Some(former) = former
+                && sessions.end(&former)?
+            {
+                connections.close(&former.name());
             }
-            Ok((key, browser))
+            Ok((key, number, browser))
         })
         .await?;
-    tracing::info!(client = %visitor.address, mailbox = me.address, "signed in");
+    tracing::info!(client = %visitor.address, mailbox, "signed in");
+    let me = Me {
+        address: mailbox,
+        number,
+    };
     let mut response = Json(me).into_response();
     let headers = response.headers_mut();
     cookies::give_session(headers, &key, remember);
@@ -240,7 +253,14 @@ fn is_sendable(password: &Secret) -> bool {
 async fn sign_out(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, Failure> {
     if let Some(key) = cookies::session(&headers) {
         app.checks.forget(&key.name());
-        app.stored(move |sessions, _| sessions.end(&key)).await?;
+        let connections = app.connections.clone();
+        app.stored(move |sessions, _| {
+            if sessions.end(&key)? {
+                connections.close(&key.name());
+            }
+            Ok(())
+        })
+        .await?;
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     cookies::take_session(response.headers_mut());
@@ -260,14 +280,18 @@ async fn sign_out_everywhere(State(app): State<Shared>, headers: HeaderMap) -> R
 }
 
 async fn ended_everywhere(app: &App, headers: &HeaderMap) -> Result<Browser, Failure> {
-    let session = app.resumed(headers).await?;
+    let (session, _) = app.resumed(headers).await?;
     let outcome = app.checks.ask(&session).await;
-    let address = app.judged(session, outcome).await?;
+    app.judged(&session.address, outcome).await?;
+    let address = session.address;
+    let connections = app.connections.clone();
     app.checks.forget_mailbox(address.digest());
     let browser = Browser::fresh()?;
     let (count, browser) = app
         .stored(move |sessions, browsers| {
-            let count = sessions.end_all(&address)?;
+            let ended = sessions.end_all(&address);
+            connections.close_mailbox(address.digest());
+            let count = ended?;
             browsers.forget_all(&address)?;
             browsers.remember(&browser, &address)?;
             Ok((count, browser))
@@ -285,10 +309,11 @@ async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 async fn seen(app: &App, headers: &HeaderMap) -> Result<Me, Failure> {
-    let session = app.resumed(headers).await?;
-    let outcome = app.checks.check(&session).await;
-    let address = app.judged(session, outcome).await?;
+    let (session, ticket) = app.resumed(headers).await?;
+    let outcome = app.checks.check(&session, ticket).await;
+    app.judged(&session.address, outcome).await?;
     Ok(Me {
-        address: address.to_string(),
+        address: session.address.to_string(),
+        number: session.number,
     })
 }

@@ -5,9 +5,13 @@
   "properties": {
     "address": {
       "type": "string"
+    },
+    "box": {
+      "type": "string"
     }
   },
   "required": [
-    "address"
+    "address",
+    "box"
   ]
 }

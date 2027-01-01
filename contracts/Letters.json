@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Letters",
+  "type": "object",
+  "properties": {
+    "highestModSeq": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "letters": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Letter"
+      }
+    },
+    "next": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "total": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "uidValidity": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "uidValidity",
+    "total",
+    "letters"
+  ],
+  "$defs": {
+    "Flag": {
+      "type": "string",
+      "enum": [
+        "seen",
+        "flagged",
+        "answered",
+        "forwarded",
+        "draft",
+        "deleted"
+      ]
+    },
+    "Letter": {
+      "type": "object",
+      "properties": {
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Flag"
+          }
+        },
+        "from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Person"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hasAttachments": {
+          "type": "boolean"
+        },
+        "received": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Person"
+          }
+        },
+        "uid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "uid",
+        "flags",
+        "to",
+        "subject",
+        "hasAttachments",
+        "size",
+        "start"
+      ]
+    },
+    "Person": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "address"
+      ]
+    }
+  }
+}

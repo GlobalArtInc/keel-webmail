@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Folders",
+  "type": "object",
+  "properties": {
+    "folders": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Folder"
+      }
+    }
+  },
+  "required": [
+    "folders"
+  ],
+  "$defs": {
+    "Folder": {
+      "type": "object",
+      "properties": {
+        "canOpen": {
+          "type": "boolean"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Role"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unread": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "folder",
+        "name",
+        "canOpen"
+      ]
+    },
+    "Role": {
+      "type": "string",
+      "enum": [
+        "inbox",
+        "drafts",
+        "sent",
+        "junk",
+        "trash",
+        "archive"
+      ]
+    }
+  }
+}

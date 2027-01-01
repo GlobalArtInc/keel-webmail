@@ -7,3 +7,6 @@
 /frontend/e2e/test-results
 *.log
 .DS_Store
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

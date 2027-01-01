@@ -12,8 +12,11 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::config::Limits;
+use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
-use crate::source::Mailbox;
+use crate::source::{
+    Cursor, Detail, Flag, Folder, FolderName, Letter, Mailbox, Page, Person, Place, Role, Source,
+};
 
 const START: u64 = 1_800_000_000;
 
@@ -22,7 +25,9 @@ struct Server {
     passwords: Mutex<HashMap<String, String>>,
     is_away: Mutex<bool>,
     is_stuck: Mutex<bool>,
+    is_cut: Mutex<bool>,
     asked: AtomicUsize,
+    open: AtomicUsize,
 }
 
 impl Server {
@@ -34,10 +39,103 @@ impl Server {
 
 struct Door(Arc<Server>);
 
-struct Opened;
+struct Opened {
+    server: Arc<Server>,
+    _place: Place,
+}
+
+impl Opened {
+    fn new(server: &Arc<Server>, place: Place) -> Box<Self> {
+        server.open.fetch_add(1, Ordering::SeqCst);
+        Box::new(Self {
+            server: server.clone(),
+            _place: place,
+        })
+    }
+
+    fn still(&self) -> Result<(), Refusal> {
+        match std::mem::take(&mut *self.server.is_cut.lock().unwrap()) {
+            true => Err(Refusal::unavailable("cut")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.server.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn letter(uid: u32) -> Letter {
+    Letter {
+        uid,
+        flags: vec![Flag::Seen],
+        received: Some("2027-01-01T00:04:05Z".to_owned()),
+        from: Some(Person {
+            name: "Boris".to_owned(),
+            address: "boris@example.org".to_owned(),
+        }),
+        to: Vec::new(),
+        subject: "Hello".to_owned(),
+        has_attachments: false,
+        size: 10,
+        start: String::new(),
+        text: None,
+    }
+}
 
 #[async_trait]
 impl Mailbox for Opened {
+    async fn answers(&mut self) -> Result<(), Refusal> {
+        self.still()
+    }
+
+    async fn folders(&mut self) -> Result<Vec<Folder>, Refusal> {
+        self.still()?;
+        Ok(vec![Folder {
+            folder: "INBOX".to_owned(),
+            name: "INBOX".to_owned(),
+            parent: None,
+            role: Some(Role::Inbox),
+            can_open: true,
+            total: Some(2),
+            unread: Some(1),
+        }])
+    }
+
+    async fn page(
+        &mut self,
+        folder: &FolderName,
+        before: Option<Cursor>,
+        detail: Detail,
+    ) -> Result<Page, Refusal> {
+        self.still()?;
+        let uid = before.map_or(7, |before| before.uid - 1);
+        match (folder.as_str(), detail, before) {
+            ("Gone", ..) => Err(Refusal::NoFolder),
+            ("Hostile", Detail::Whole, _) => Err(Refusal::Unreadable),
+            (_, _, Some(before)) if before.uid_validity != 9 => Err(Refusal::FolderChanged),
+            _ => Ok(Page {
+                uid_validity: 9,
+                highest_mod_seq: Some(1 << 60),
+                total: 2,
+                next: before.is_none().then_some(Cursor {
+                    uid_validity: 9,
+                    uid,
+                }),
+                letters: vec![letter(uid)],
+            }),
+        }
+    }
+
+    async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
+        for letter in letters {
+            letter.start = "Hi there".to_owned();
+        }
+        Ok(())
+    }
+
     async fn sign_out(self: Box<Self>) {}
 }
 
@@ -47,7 +145,7 @@ impl Source for Door {
         &self,
         address: &Address,
         password: &Secret,
-        _: Purpose,
+        place: Place,
     ) -> Result<Box<dyn Mailbox>, Refusal> {
         self.0.asked.fetch_add(1, Ordering::SeqCst);
         let is_stuck = *self.0.is_stuck.lock().unwrap();
@@ -59,7 +157,7 @@ impl Source for Door {
         }
         let passwords = self.0.passwords.lock().unwrap();
         match passwords.get(address.as_str()) {
-            Some(own) if own == password.reveal() => Ok(Box::new(Opened)),
+            Some(own) if own == password.reveal() => Ok(Opened::new(&self.0, place)),
             _ => Err(Refusal::Denied),
         }
     }
@@ -107,12 +205,14 @@ impl Site {
         let time = Arc::new(AtomicU64::new(START));
         let clock: Clock = Arc::new(move || time.load(Ordering::SeqCst));
         let server = Arc::new(Server::default());
-        server.set("anna@example.org", "right");
+        server.set("anna@example.org", &RIGHT);
         let source = Arc::new(Door(server.clone()));
+        let most = Limits::default().mail_connections;
+        let connections = Arc::new(Connections::new(source, most));
         let app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
-            source.clone(),
-            Checks::new(source, Duration::from_secs(30)),
+            connections.clone(),
+            Checks::new(connections, Duration::from_secs(30)),
             Arc::new(Sessions::open(home.path().join("s"), clock.clone()).unwrap()),
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
             Guard::new(&Limits::default()),
@@ -171,9 +271,19 @@ impl Site {
         self.send(request.body(Body::empty()).unwrap()).await
     }
 
-    async fn me(&self, jar: &str) -> Answer {
-        let request = self.request("GET", "/api/me").header("cookie", jar);
+    async fn get(&self, path: &str, jar: &str) -> Answer {
+        let request = self.request("GET", path).header("cookie", jar);
         self.send(request.body(Body::empty()).unwrap()).await
+    }
+
+    async fn me(&self, jar: &str) -> Answer {
+        self.get("/api/me", jar).await
+    }
+
+    async fn enter(&self) -> (String, String) {
+        let answer = self.sign_in("anna", &RIGHT, "").await;
+        let own = format!("/api/m/{}", answer.body["box"].as_str().unwrap());
+        (answer.jar(), own)
     }
 }
 
@@ -184,9 +294,9 @@ const FAILED: (u16, &str) = (401, "sign_in_failed");
 #[tokio::test(start_paused = true)]
 async fn a_browser_signs_in_and_out_on_a_name_of_its_own() {
     let site = Site::own();
-    let answer = site.sign_in("anna", "right", "").await;
+    let answer = site.sign_in("anna", &RIGHT, "").await;
     assert_eq!(answer.status, 200);
-    assert_eq!(answer.body, json!({ "address": "anna@example.org" }));
+    assert_eq!(answer.body["address"], "anna@example.org");
     let cookies = answer.cookies();
     assert!(cookies[0].starts_with("__Host-keel_mail="));
     assert!(cookies[0].ends_with("; Path=/; Secure; HttpOnly; SameSite=Strict"));
@@ -202,8 +312,8 @@ async fn a_browser_signs_in_and_out_on_a_name_of_its_own() {
 #[tokio::test(start_paused = true)]
 async fn under_a_path_of_the_panel_the_routes_keep_to_it_and_the_cookie_to_the_host() {
     let site = Site::panel();
-    assert_eq!(site.sign_in("anna", "right", "").await.code(), FAILED);
-    let answer = site.sign_in("anna@example.org", "right", "").await;
+    assert_eq!(site.sign_in("anna", &RIGHT, "").await.code(), FAILED);
+    let answer = site.sign_in("anna@example.org", &RIGHT, "").await;
     let cookies = answer.cookies();
     assert!(cookies[0].starts_with("__Host-keel_mail="));
     assert!(cookies[0].ends_with("; Path=/; Secure; HttpOnly; SameSite=Strict"));
@@ -225,7 +335,7 @@ async fn under_a_path_of_the_panel_the_routes_keep_to_it_and_the_cookie_to_the_h
 #[tokio::test(start_paused = true)]
 async fn a_session_that_is_remembered_has_a_cookie_with_an_age() {
     let site = Site::own();
-    let body = json!({ "login": "anna", "password": "right", "remember": true });
+    let body = json!({ "login": "anna", "password": RIGHT.as_str(), "remember": true });
     let request = site.change("/api/sign-in").body(body.to_string().into());
     let answer = site.send(request.unwrap()).await;
     assert!(answer.cookies()[0].ends_with("; Max-Age=7776000"));
@@ -235,17 +345,17 @@ async fn a_session_that_is_remembered_has_a_cookie_with_an_age() {
 async fn every_failed_sign_in_gets_the_same_answer() {
     let site = Site::own();
     let start = tokio::time::Instant::now();
-    let wrong = site.sign_in("anna", "wrong", "").await;
+    let wrong = site.sign_in("anna", &WRONG, "").await;
     assert_eq!(wrong.code(), FAILED);
     assert!(start.elapsed() >= FAILS_AFTER);
     for (login, password) in [
-        ("nobody", "right"),
-        ("a b", "right"),
-        ("anna", ""),
-        ("anna", "right\r\n"),
+        ("nobody", RIGHT.clone()),
+        ("a b", RIGHT.clone()),
+        ("anna", String::new()),
+        ("anna", format!("{}\r\n", *RIGHT)),
     ] {
         let start = tokio::time::Instant::now();
-        let answer = site.sign_in(login, password, "").await;
+        let answer = site.sign_in(login, &password, "").await;
         assert!(start.elapsed() >= FAILS_AFTER);
         assert_eq!((answer.status, &answer.body), (wrong.status, &wrong.body));
         assert_eq!(answer.headers, wrong.headers);
@@ -255,10 +365,10 @@ async fn every_failed_sign_in_gets_the_same_answer() {
 #[tokio::test(start_paused = true)]
 async fn a_mail_server_that_is_away_is_not_a_wrong_password() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     *site.server.is_away.lock().unwrap() = true;
     for _ in 0..30 {
-        let answer = site.sign_in("anna", "right", "").await;
+        let answer = site.sign_in("anna", &RIGHT, "").await;
         assert_eq!(answer.code(), (503, "mail_unavailable"));
     }
     assert_eq!(site.me(&jar).await.code(), (503, "mail_unavailable"));
@@ -269,15 +379,15 @@ async fn a_mail_server_that_is_away_is_not_a_wrong_password() {
 #[tokio::test(start_paused = true)]
 async fn a_changed_password_ends_every_session_of_the_mailbox() {
     let site = Site::own();
-    site.server.set("boris@example.org", "right");
-    let first = site.sign_in("anna", "right", "").await.jar();
-    let second = site.sign_in("anna", "right", "").await.jar();
-    let other = site.sign_in("boris", "right", "").await.jar();
-    assert_eq!(site.sign_in("anna", "wrong", "").await.code(), FAILED);
+    site.server.set("boris@example.org", &RIGHT);
+    let first = site.sign_in("anna", &RIGHT, "").await.jar();
+    let second = site.sign_in("anna", &RIGHT, "").await.jar();
+    let other = site.sign_in("boris", &RIGHT, "").await.jar();
+    assert_eq!(site.sign_in("anna", &WRONG, "").await.code(), FAILED);
     assert_eq!(site.me(&second).await.status, 200);
-    site.server.set("anna@example.org", "new");
+    site.server.set("anna@example.org", &NEW);
     assert_eq!(site.me(&first).await.code(), SIGNED_OUT);
-    site.server.set("anna@example.org", "right");
+    site.server.set("anna@example.org", &RIGHT);
     assert_eq!(site.me(&second).await.code(), SIGNED_OUT);
     assert_eq!(site.me(&other).await.status, 200);
 }
@@ -285,8 +395,8 @@ async fn a_changed_password_ends_every_session_of_the_mailbox() {
 #[tokio::test(start_paused = true)]
 async fn signing_out_everywhere_ends_all_sessions_and_forgets_the_other_browsers() {
     let site = Site::own();
-    let first = site.sign_in("anna", "right", "").await.jar();
-    let second = site.sign_in("anna", "right", "").await.jar();
+    let first = site.sign_in("anna", &RIGHT, "").await.jar();
+    let second = site.sign_in("anna", &RIGHT, "").await.jar();
     let stranger = site.post("/api/sign-out-everywhere", "").await;
     assert_eq!(stranger.code(), SIGNED_OUT);
     let left = site.post("/api/sign-out-everywhere", &first).await;
@@ -294,39 +404,39 @@ async fn signing_out_everywhere_ends_all_sessions_and_forgets_the_other_browsers
     assert_eq!(left.cookies()[0], GONE);
     assert_eq!(site.me(&second).await.code(), SIGNED_OUT);
     for _ in 0..10 {
-        assert_eq!(site.sign_in("anna", "wrong", "").await.code(), FAILED);
+        assert_eq!(site.sign_in("anna", &WRONG, "").await.code(), FAILED);
     }
     for former in [&first, &second] {
-        assert_eq!(site.sign_in("anna", "right", former).await.status, 429);
+        assert_eq!(site.sign_in("anna", &RIGHT, former).await.status, 429);
     }
-    assert_eq!(site.sign_in("anna", "right", &left.jar()).await.status, 200);
+    assert_eq!(site.sign_in("anna", &RIGHT, &left.jar()).await.status, 200);
 }
 
 #[tokio::test(start_paused = true)]
 async fn signing_out_everywhere_asks_the_mail_server_first() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     assert_eq!(site.me(&jar).await.status, 200);
     *site.server.is_away.lock().unwrap() = true;
     let away = site.post("/api/sign-out-everywhere", &jar).await;
     assert_eq!(away.code(), (503, "mail_unavailable"));
     *site.server.is_away.lock().unwrap() = false;
     assert_eq!(site.me(&jar).await.status, 200);
-    site.server.set("anna@example.org", "new");
+    site.server.set("anna@example.org", &NEW);
     let refused = site.post("/api/sign-out-everywhere", &jar).await;
     assert_eq!(refused.code(), SIGNED_OUT);
     assert!(refused.takes_the_session());
     for _ in 0..10 {
-        assert_eq!(site.sign_in("anna", "wrong", "").await.code(), FAILED);
+        assert_eq!(site.sign_in("anna", &WRONG, "").await.code(), FAILED);
     }
-    assert_eq!(site.sign_in("anna", "new", "").await.status, 429);
-    assert_eq!(site.sign_in("anna", "new", &jar).await.status, 200);
+    assert_eq!(site.sign_in("anna", &NEW, "").await.status, 429);
+    assert_eq!(site.sign_in("anna", &NEW, &jar).await.status, 200);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_passed_check_is_not_repeated_for_half_a_minute() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     let asked = || site.server.asked.load(Ordering::SeqCst);
     let before = asked();
     for _ in 0..5 {
@@ -334,15 +444,15 @@ async fn a_passed_check_is_not_repeated_for_half_a_minute() {
     }
     assert_eq!(asked(), before + 1);
     sleep(Duration::from_secs(30)).await;
-    site.server.set("anna@example.org", "new");
+    site.server.set("anna@example.org", &NEW);
     assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_second_sign_in_ends_the_former_session_of_the_browser() {
     let site = Site::own();
-    let former = site.sign_in("anna", "right", "").await.jar();
-    let jar = site.sign_in("anna", "right", &former).await.jar();
+    let former = site.sign_in("anna", &RIGHT, "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, &former).await.jar();
     assert_eq!(site.me(&former).await.code(), SIGNED_OUT);
     assert_eq!(site.me(&jar).await.status, 200);
 }
@@ -350,7 +460,7 @@ async fn a_second_sign_in_ends_the_former_session_of_the_browser() {
 #[tokio::test(start_paused = true)]
 async fn only_a_dead_session_the_browser_brought_is_taken_from_it() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     for (brought, is_taken) in [
         (String::new(), false),
         (format!("{jar}; {jar}"), false),
@@ -368,7 +478,7 @@ async fn only_a_dead_session_the_browser_brought_is_taken_from_it() {
 #[tokio::test(start_paused = true)]
 async fn a_damaged_cookie_of_another_site_does_not_hide_ours() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     let line = [b"other=\xff\xfe; ", jar.as_bytes()].concat();
     let request = site.request("GET", "/api/me").header("cookie", line);
     let answer = site.send(request.body(Body::empty()).unwrap()).await;
@@ -380,16 +490,16 @@ async fn a_request_that_takes_too_long_is_answered_and_still_counted() {
     let site = Site::own();
     *site.server.is_stuck.lock().unwrap() = true;
     for _ in 0..10 {
-        let answer = site.sign_in("anna", "right", "").await;
+        let answer = site.sign_in("anna", &RIGHT, "").await;
         assert_eq!(answer.code(), (503, "too_slow"));
     }
-    assert_eq!(site.sign_in("anna", "right", "").await.status, 429);
+    assert_eq!(site.sign_in("anna", &RIGHT, "").await.status, 429);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_panel_on_a_bare_ipv6_address_is_served() {
     let site = Site::new("/webmail", "[2001:db8::1]:1500");
-    let answer = site.sign_in("anna@example.org", "right", "").await;
+    let answer = site.sign_in("anna@example.org", &RIGHT, "").await;
     assert_eq!(answer.status, 200);
     let policy = answer.headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(policy.contains("connect-src 'self';"));
@@ -459,12 +569,12 @@ async fn a_body_that_is_not_understood_is_not_repeated() {
 #[tokio::test(start_paused = true)]
 async fn guessing_is_stopped_before_it_reaches_the_mail_server() {
     let site = Site::own();
-    let jar = site.sign_in("anna", "right", "").await.jar();
+    let jar = site.sign_in("anna", &RIGHT, "").await.jar();
     for _ in 0..10 {
-        assert_eq!(site.sign_in("anna", "wrong", "").await.code(), FAILED);
+        assert_eq!(site.sign_in("anna", &WRONG, "").await.code(), FAILED);
     }
     let asked = site.server.asked.load(Ordering::SeqCst);
-    let stopped = site.sign_in("anna", "right", "").await;
+    let stopped = site.sign_in("anna", &RIGHT, "").await;
     assert_eq!(stopped.code(), (429, "too_many_attempts"));
     assert!(
         stopped.body["retryAfter"]
@@ -472,7 +582,7 @@ async fn guessing_is_stopped_before_it_reaches_the_mail_server() {
             .is_some_and(|wait| wait <= 60)
     );
     assert_eq!(site.server.asked.load(Ordering::SeqCst), asked);
-    assert_eq!(site.sign_in("anna", "right", &jar).await.status, 200);
+    assert_eq!(site.sign_in("anna", &RIGHT, &jar).await.status, 200);
 }
 
 #[tokio::test(start_paused = true)]
@@ -490,4 +600,131 @@ async fn every_answer_carries_the_headers_of_the_client() {
     let own = Site::own().me("").await;
     let policy = own.headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(policy.contains("connect-src https://webmail.example.org/;"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_is_open_only_to_the_session_it_belongs_to() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let (_, other) = site.enter().await;
+    assert_ne!(own, other);
+    let me = site.me(&jar).await;
+    assert_eq!(own, format!("/api/m/{}", me.body["box"].as_str().unwrap()));
+    let asked = site.server.asked.load(Ordering::SeqCst);
+    for path in [&other, "/api/m/", "/api/m/anna@example.org", "/api/m/%ff"] {
+        for rest in ["/folders", "/letters?folder=INBOX"] {
+            let answer = site.get(&format!("{path}{rest}"), &jar).await;
+            assert_eq!(answer.code(), (404, "not_found"), "{path}{rest}");
+        }
+    }
+    let stranger = site.get(&format!("{own}/folders"), "").await;
+    assert_eq!(stranger.code(), SIGNED_OUT);
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(site.get(&format!("{own}/folders"), &jar).await.status, 200);
+}
+
+#[tokio::test(start_paused = true)]
+async fn folders_and_letters_are_answered_as_the_contract_says() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let folders = site.get(&format!("{own}/folders"), &jar).await;
+    let inbox = json!({
+        "folder": "INBOX", "name": "INBOX", "parent": null, "role": "inbox",
+        "canOpen": true, "total": 2, "unread": 1,
+    });
+    assert_eq!(folders.body, json!({ "folders": [inbox] }));
+    let letters = site.get(&format!("{own}/letters?folder=INBOX"), &jar).await;
+    let hello = json!({
+        "uid": 7, "flags": ["seen"], "received": "2027-01-01T00:04:05Z",
+        "from": { "name": "Boris", "address": "boris@example.org" }, "to": [],
+        "subject": "Hello", "hasAttachments": false, "size": 10, "start": "Hi there",
+    });
+    let page = json!({
+        "uidValidity": 9, "highestModSeq": "1152921504606846976", "total": 2,
+        "next": "9.7", "letters": [hello],
+    });
+    assert_eq!(letters.body, page);
+    let path = format!("{own}/letters?folder=INBOX&before=9.7");
+    let older = site.get(&path, &jar).await;
+    assert_eq!(older.body["letters"][0]["uid"], 6);
+    assert_eq!(older.body["next"], Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_letters_is_checked_before_it_is_asked() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let asked = site.server.asked.load(Ordering::SeqCst);
+    for query in [
+        "",
+        "folder=",
+        "folder=a%00",
+        "folder=a%0d%0aA1%20LOGOUT",
+        "folder=INBOX&before=7",
+        "folder=INBOX&before=9.-1",
+        "folder=INBOX&limit=1000",
+    ] {
+        let answer = site.get(&format!("{own}/letters?{query}"), &jar).await;
+        assert_eq!(answer.code(), (400, "bad_request"), "{query}");
+    }
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), asked);
+    for (query, code) in [
+        ("folder=Gone", (404, "no_folder")),
+        ("folder=INBOX&before=8.7", (409, "folder_changed")),
+    ] {
+        let answer = site.get(&format!("{own}/letters?{query}"), &jar).await;
+        assert_eq!(answer.code(), code);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_with_a_letter_that_cannot_be_read_comes_without_structure() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let answer = site
+        .get(&format!("{own}/letters?folder=Hostile"), &jar)
+        .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body["letters"][0]["subject"], "Hello");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_connection_serves_the_requests_of_a_session_and_ends_with_it() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let count = || {
+        let asked = site.server.asked.load(Ordering::SeqCst);
+        (asked, site.server.open.load(Ordering::SeqCst))
+    };
+    let folders = format!("{own}/folders");
+    for _ in 0..3 {
+        assert_eq!(site.get(&folders, &jar).await.status, 200);
+        assert_eq!(site.me(&jar).await.status, 200);
+    }
+    assert_eq!(count(), (2, 1));
+    *site.server.is_cut.lock().unwrap() = true;
+    assert_eq!(site.get(&folders, &jar).await.status, 200);
+    assert_eq!(count(), (3, 1));
+    site.post("/api/sign-out", &jar).await;
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(count().1, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_password_ends_the_connections_of_the_whole_mailbox() {
+    let site = Site::own();
+    let (first, first_box) = site.enter().await;
+    let (second, second_box) = site.enter().await;
+    let (third, _) = site.enter().await;
+    let folders = |own: &str| format!("{own}/folders");
+    site.get(&folders(&first_box), &first).await;
+    site.get(&folders(&second_box), &second).await;
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 2);
+    site.server.set("anna@example.org", &NEW);
+    assert_eq!(site.me(&third).await.code(), SIGNED_OUT);
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(site.server.open.load(Ordering::SeqCst), 0);
+    let answer = site.get(&folders(&first_box), &first).await;
+    assert_eq!(answer.code(), SIGNED_OUT);
+    assert!(answer.takes_the_session());
 }

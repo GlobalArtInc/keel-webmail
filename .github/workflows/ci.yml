@@ -53,7 +53,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
 
       - name: Clippy
         if: ${{ !cancelled() }}
@@ -78,7 +80,9 @@ jobs:
 
       - name: Advisories and licences
         if: ${{ !cancelled() }}
-        run: cargo deny --locked check advisories licenses
+        run: |
+          cargo deny --locked check advisories licenses
+          cargo deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check advisories licenses
 
   test:
     name: tests
@@ -100,6 +104,35 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
 
+  fuzz:
+    name: fuzz the names of folders
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-fuzz
+
+      - name: Any name is refused or written as one argument
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu folder_name -- -max_total_time=60 -max_len=1100
+
   stand:
     name: stand with a real Dovecot
     runs-on: ubuntu-24.04
@@ -120,5 +153,5 @@ jobs:
       - name: Build
         run: cargo build --locked -p keel-webmail-bin
 
-      - name: Sign in and out against Dovecot of Debian 13
+      - name: Sign in, read and sign out against Dovecot of Debian 13
         run: hack/stand/run.sh target/debug/keel-webmail
