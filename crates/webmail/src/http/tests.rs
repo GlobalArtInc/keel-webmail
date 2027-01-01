@@ -911,6 +911,51 @@ async fn listening_does_not_prolong_a_session_and_ends_with_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_former_password_gets_no_events_though_the_mailbox_is_watched() {
+    let site = Site::own();
+    let (former, _) = site.enter().await;
+    site.server.set("anna@example.org", &NEW);
+    let jar = site.sign_in("anna", &NEW, "").await.jar();
+    let mut lines = site.listen(&jar).await.into_body().into_data_stream();
+    assert_eq!(lines.next().await.unwrap().unwrap(), ":\n\n");
+    let refused = site.get("/api/events", &former).await;
+    assert_eq!(refused.code(), SIGNED_OUT);
+    assert!(refused.takes_the_session());
+    let end = timeout(Duration::from_secs(2), lines.next()).await;
+    assert!(end.unwrap().is_none());
+    assert_eq!(site.me(&jar).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_stream_ends_when_its_own_password_no_longer_fits() {
+    let site = Site::own();
+    let (former, _) = site.enter().await;
+    let lines = site.listen(&former).await.into_body().into_data_stream();
+    site.server.set("anna@example.org", &NEW);
+    let jar = site.sign_in("anna", &NEW, "").await.jar();
+    let _watched = site.listen(&jar).await;
+    let rest = timeout(Duration::from_secs(301), lines.count()).await;
+    assert_eq!(rest.unwrap(), 12);
+    assert_eq!(site.me(&former).await.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_need_a_mail_server_that_answers_and_the_session_outlives_it() {
+    let site = Site::own();
+    let (jar, _) = site.enter().await;
+    *site.server.is_away.lock().unwrap() = true;
+    let away = site.get("/api/events", &jar).await;
+    assert_eq!(away.code(), (503, "mail_unavailable"));
+    *site.server.is_away.lock().unwrap() = false;
+    let lines = site.listen(&jar).await.into_body().into_data_stream();
+    *site.server.is_away.lock().unwrap() = true;
+    let rest = timeout(Duration::from_secs(301), lines.count()).await;
+    assert!(rest.is_ok());
+    *site.server.is_away.lock().unwrap() = false;
+    assert_eq!(site.me(&jar).await.status, 200);
+}
+
+#[tokio::test(start_paused = true)]
 async fn signing_out_everywhere_ends_every_stream_and_the_watch() {
     let site = Site::own();
     let (first, _) = site.enter().await;

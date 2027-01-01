@@ -116,8 +116,7 @@ pub(crate) struct Watches {
 }
 
 pub(crate) struct Reading {
-    pub(crate) session: Digest,
-    pub(crate) number: String,
+    pub(crate) session: Arc<Session>,
     queue: Arc<Queue>,
     stage: watch::Receiver<Stage>,
     mailbox: Digest,
@@ -205,8 +204,7 @@ impl Watches {
         };
         drop(state);
         Some(Reading {
-            session: session.name,
-            number: session.number.clone(),
+            session,
             queue,
             stage,
             mailbox,

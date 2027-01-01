@@ -163,6 +163,10 @@ more, since what happened in between was not told.
 Open the stream first and read the folders after that, so nothing falls in between. When it ends, open
 it again, and do the same. An answer `signed_out` means the session is over.
 
+The password of the session that listens is asked about as `GET me` does it, before the stream begins
+and every 5 minutes while it is open. When it no longer fits, every session of the mailbox ends and the
+stream with them; when the mail server is away, the answer is `mail_unavailable` and an open stream ends.
+
 Listening does not prolong a session. The stream ends when the session is signed out or ended, and
 within 25 seconds after its time is over. Every 25 seconds a comment is sent, so the server in front
 must not close a silent answer sooner than that, and must not hold back or compress the stream; for
