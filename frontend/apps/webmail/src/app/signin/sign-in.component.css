@@ -1,0 +1,58 @@
+.login {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-height: 100%;
+  padding: 24px 16px;
+}
+
+.card-column {
+  width: min(420px, 100%);
+}
+
+.top {
+  margin-bottom: 24px;
+  text-align: center;
+}
+
+.mark {
+  display: block;
+  margin: 0 auto 14px;
+}
+
+h1 {
+  margin: 0;
+  font: 600 25px/30px var(--phx-font-sans);
+}
+
+.domain {
+  margin: 4px 0 0;
+  color: var(--phx-ink-muted);
+  font-size: 16px;
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 28px;
+  border-radius: 16px;
+  background: var(--phx-surface);
+}
+
+button[type='submit'] {
+  width: 100%;
+  justify-content: center;
+  height: 44px;
+  font-size: 16px;
+}
+
+.help {
+  margin: 18px 0 0;
+  color: var(--phx-ink-muted);
+  line-height: 20px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}

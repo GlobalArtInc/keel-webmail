@@ -1,0 +1,106 @@
+@if (view(); as view) {
+  <div class="tools">
+    @if (narrow()) {
+      <button
+        phxIconButton="transparent"
+        icon="arrow-left"
+        data-testid="back"
+        [label]="'webmail.letter.back' | word"
+        (click)="store.closeLetter()"
+      ></button>
+    }
+    <phx-toolbar [label]="'webmail.letter.actions' | word">
+      @if (archive(); as archive) {
+        <button
+          phxToolbarButton
+          icon="archive"
+          data-testid="archive"
+          [label]="'webmail.letter.archive' | word"
+          (click)="store.move(view.letter, archive)"
+        >
+          @if (!narrow()) {
+            {{ 'webmail.letter.archive' | word }}
+          }
+        </button>
+      }
+      <button
+        phxToolbarButton
+        icon="trash-2"
+        data-testid="delete"
+        [label]="'webmail.letter.delete' | word"
+        (click)="delete(view.letter)"
+      >
+        @if (!narrow()) {
+          {{ 'webmail.letter.delete' | word }}
+        }
+      </button>
+      @if (junk(); as junk) {
+        <button
+          phxToolbarButton
+          icon="triangle-alert"
+          data-testid="spam"
+          [label]="'webmail.letter.spam' | word"
+          (click)="store.move(view.letter, junk)"
+        >
+          @if (!narrow()) {
+            {{ 'webmail.letter.spam' | word }}
+          }
+        </button>
+      }
+      <button
+        phxToolbarButton
+        icon="mail"
+        data-testid="mark-unread"
+        [label]="'webmail.letter.mark_unread' | word"
+        (click)="store.markUnread(view.letter)"
+      >
+        @if (!narrow()) {
+          {{ 'webmail.letter.mark_unread' | word }}
+        }
+      </button>
+    </phx-toolbar>
+  </div>
+  <article class="scroll" data-testid="letter">
+    <div class="title">
+      <h2 dir="auto">{{ view.letter.subject || ('webmail.letter.no_subject' | word) }}</h2>
+      <button
+        phxIconButton="transparent"
+        class="mail-star"
+        icon="star"
+        data-testid="letter-star"
+        [pressed]="view.isFlagged"
+        [label]="(view.isFlagged ? 'webmail.row.unstar' : 'webmail.row.star') | word"
+        (click)="store.mark(view.letter, 'flagged', !view.isFlagged)"
+      ></button>
+    </div>
+    <div class="from">
+      <span class="mail-initials" aria-hidden="true">{{ view.initials }}</span>
+      <div class="people">
+        <div data-testid="letter-from">
+          <b dir="auto">{{ view.name }}</b>
+          @if (view.address && view.address !== view.name) {
+            <span class="address">{{ view.address }}</span>
+          }
+        </div>
+        @if (view.recipients) {
+          <div class="to" data-testid="letter-to" [title]="view.recipientAddresses">
+            {{ 'webmail.letter.to' | word: { names: view.recipients } }}
+            <span class="mail-hidden">{{ view.recipientAddresses }}</span>
+          </div>
+        }
+      </div>
+      <time>{{ view.date }}</time>
+    </div>
+    <mail-letter-frame [address]="view.body" />
+  </article>
+} @else {
+  <div class="none">
+    <phx-empty
+      icon="mail"
+      [panel]="false"
+      [headingLevel]="2"
+      [title]="'webmail.letter.none' | word"
+      [text]="'webmail.letter.none_text' | word"
+    />
+  </div>
+}

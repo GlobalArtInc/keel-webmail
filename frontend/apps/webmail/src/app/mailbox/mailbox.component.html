@@ -1,0 +1,29 @@
+<phx-layout [class.reading]="store.openUid() !== null" [(sidebarOpen)]="foldersOpen">
+  <phx-sidebar
+    phxSidebar
+    [pinnable]="false"
+    [searchable]="false"
+    [label]="'webmail.folders.title' | word"
+  >
+    <div phxSidebarLogo class="brand">
+      <img src="mark.svg" alt="" width="17" height="22" />
+      <span class="brand-text">
+        <b class="mail-line">{{ 'webmail.title' | word }}</b>
+        <span class="mail-line">{{ domain }}</span>
+      </span>
+    </div>
+    <mail-folders (chosen)="choose($event)" />
+  </phx-sidebar>
+  @if (mobile()) {
+    <div phxRail><mail-account compact /></div>
+  }
+  <main class="screen" [class.reading]="store.openUid() !== null">
+    @if (!mobile()) {
+      <header class="bar"><mail-account /></header>
+    }
+    <div class="panes">
+      <section class="pane list"><mail-letter-list /></section>
+      <section class="pane reader"><mail-letter-view /></section>
+    </div>
+  </main>
+</phx-layout>

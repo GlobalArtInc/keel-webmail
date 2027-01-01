@@ -1,0 +1,106 @@
+<header class="head">
+  <h1 class="mail-line">{{ title() }}</h1>
+  @if (store.currentFolder()?.unread; as unread) {
+    <span class="count">{{ 'webmail.list.unread' | word: { count: unread } }}</span>
+  }
+</header>
+
+<div class="scroll" data-testid="list">
+  @switch (store.status()) {
+    @case ('loading') {
+      <div class="state"><phx-loader [loading]="true" /></div>
+    }
+    @case ('failed') {
+      <phx-error
+        plain
+        [title]="'webmail.list.failed' | word"
+        [retryLabel]="'webmail.common.retry' | word"
+        (retry)="store.reload()"
+      />
+    }
+    @case ('ready') {
+      @if (rows().length === 0 && !store.listing()?.next) {
+        <phx-empty
+          icon="inbox"
+          data-testid="empty-folder"
+          [panel]="false"
+          [headingLevel]="2"
+          [title]="'webmail.list.empty' | word"
+          [text]="'webmail.list.empty_text' | word"
+        />
+      } @else {
+        <ul>
+          @for (row of rows(); track row.letter.uid) {
+            @if (row.heading) {
+              <li class="day">{{ row.heading | word }}</li>
+            }
+            <li
+              class="row"
+              data-testid="letter-row"
+              [attr.data-uid]="row.letter.uid"
+              [class.unread]="row.isUnread"
+              [class.open]="row.letter.uid === store.openUid()"
+            >
+              <button
+                type="button"
+                class="hit"
+                [attr.aria-current]="row.letter.uid === store.openUid() ? 'true' : null"
+                (click)="store.open(row.letter)"
+              >
+                <span class="dot" aria-hidden="true"></span>
+                <span class="line first">
+                  <span class="sender mail-line" [title]="row.address" dir="auto">{{
+                    row.sender
+                  }}</span>
+                  @if (row.address && row.address !== row.sender) {
+                    <span class="mail-hidden">{{ row.address }}</span>
+                  }
+                  @if (row.isUnread) {
+                    <span class="mail-hidden">{{ 'webmail.row.unread' | word }}</span>
+                  }
+                  <time>{{ row.time }}</time>
+                </span>
+                <span class="line second">
+                  <span class="subject mail-line" dir="auto">{{
+                    row.letter.subject || ('webmail.letter.no_subject' | word)
+                  }}</span>
+                  @if (row.letter.hasAttachments) {
+                    <phx-icon class="clip" name="paperclip" />
+                    <span class="mail-hidden">{{ 'webmail.row.attachment' | word }}</span>
+                  }
+                </span>
+                <span class="start mail-line" dir="auto">{{ row.letter.start }}</span>
+              </button>
+              <button
+                phxIconButton="transparent"
+                size="small"
+                class="star mail-star"
+                icon="star"
+                data-testid="row-star"
+                [pressed]="row.isFlagged"
+                [label]="(row.isFlagged ? 'webmail.row.unstar' : 'webmail.row.star') | word"
+                (click)="star(row)"
+              ></button>
+            </li>
+          }
+        </ul>
+        @if (store.moreFailed()) {
+          <phx-error
+            plain
+            [title]="'webmail.list.failed' | word"
+            [retryLabel]="'webmail.common.retry' | word"
+            (retry)="store.more()"
+          />
+        } @else {
+          @for (cursor of [store.cursor()]; track cursor) {
+            @if (cursor) {
+              <div class="state" mailReached (mailReached)="store.more()">
+                <phx-loader [loading]="true" />
+              </div>
+            }
+          }
+        }
+      }
+    }
+  }
+</div>

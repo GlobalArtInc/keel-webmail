@@ -1,0 +1,8 @@
+dist
+node_modules
+.angular
+coverage
+words
+pnpm-lock.yaml
+e2e/test-results
+e2e/screens

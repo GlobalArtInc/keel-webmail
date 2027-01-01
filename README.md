@@ -35,6 +35,7 @@ The server part is written in Rust, the interface in Angular with
 
 [docs/server.md](docs/server.md) describes the boundary of the `webmail` process: its settings, its
 sockets, its API and what it keeps on disk.
+[docs/client.md](docs/client.md) describes the interface and what the server of its page has to do.
 
 ## Security
 
