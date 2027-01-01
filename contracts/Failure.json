@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Failure",
+  "type": "object",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/Code"
+    },
+    "retryAfter": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "code"
+  ],
+  "$defs": {
+    "Code": {
+      "type": "string",
+      "enum": [
+        "bad_request",
+        "wrong_origin",
+        "not_found",
+        "wrong_method",
+        "sign_in_failed",
+        "too_many_attempts",
+        "mail_unavailable",
+        "too_slow",
+        "signed_out",
+        "internal"
+      ]
+    }
+  }
+}

@@ -33,6 +33,9 @@ The server part is written in Rust, the interface in Angular with
 | `webmail` | signs in over IMAP, reads and cleans messages, serves the interface | the network, the files of the mailboxes |
 | `webmail-out` | passes outgoing mail to the mail server, fetches pictures on request | the contents of the mailboxes |
 
+[docs/server.md](docs/server.md) describes the boundary of the `webmail` process: its settings, its
+sockets, its API and what it keeps on disk.
+
 ## Security
 
 Please report a vulnerability in private, through

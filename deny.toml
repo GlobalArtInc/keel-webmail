@@ -1,0 +1,12 @@
+[advisories]
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is archived and no safe upgrade exists; it comes in through the YAML library, which only reads the configuration file of the administrator" },
+]
+
+[licenses]
+unused-allowed-license = "deny"
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
+exceptions = [
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+]
