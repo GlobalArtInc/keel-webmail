@@ -15,9 +15,12 @@ async-imap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+chrono = { workspace = true }
+encodify = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 log = { workspace = true }
+mail-parser = { workspace = true }
 ring = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

@@ -12,6 +12,7 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::browsers::Browsers;
 use crate::checks::Checks;
 use crate::config::{Config, Level, Log, LogFormat};
+use crate::connections::Connections;
 use crate::guard::Guard;
 use crate::http::{App, listen, router};
 use crate::session::{Sessions, system_clock};
@@ -19,6 +20,7 @@ use crate::socket;
 use crate::source::Imap;
 
 const SWEEP_EVERY: Duration = Duration::from_mins(10);
+const PART_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -76,21 +78,20 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         source,
     })?;
     let guard = Guard::new(&config.limits);
-    let source = Arc::new(Imap::new(
-        config.imap_socket,
-        config.limits.mail_connections,
-    ));
+    let source = Arc::new(Imap::new(config.imap_socket));
+    let connections = Arc::new(Connections::new(source, config.limits.mail_connections));
     let fresh_for = Duration::from_secs(config.limits.recheck_seconds.get().into());
-    let checks = Checks::new(source.clone(), fresh_for);
+    let checks = Checks::new(connections.clone(), fresh_for);
     let app = App::new(
         config.base_path,
-        source,
+        connections.clone(),
         checks,
         sessions.clone(),
         browsers.clone(),
         guard,
     );
     let sweeper = tokio::spawn(sweep(sessions, browsers));
+    let parter = tokio::spawn(part_with_idle(connections));
     tracing::info!(socket = %config.socket.display(), "listening");
     let served = listen(
         listener,
@@ -100,6 +101,7 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     );
     let served = served.await;
     sweeper.abort();
+    parter.abort();
     served.map_err(RunError::Serve)
 }
 
@@ -151,6 +153,15 @@ async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>) {
             Ok(count) => tracing::info!(count, "removed expired sessions"),
             Err(error) => tracing::error!(%error, "expired sessions could not be removed"),
         }
+    }
+}
+
+async fn part_with_idle(connections: Arc<Connections>) {
+    let mut turns = interval(PART_EVERY);
+    turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        turns.tick().await;
+        connections.sweep();
     }
 }
 

@@ -1,0 +1,613 @@
+mod letter;
+mod listing;
+mod meter;
+mod quote;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use async_imap::error::Error;
+use async_imap::imap_proto::{
+    AttributeValue, MailboxDatum, Outcome, Response, ResponseCode, Status,
+};
+use async_imap::{Client, Session};
+use async_trait::async_trait;
+use tokio::net::UnixStream;
+use tokio::time::timeout;
+
+use self::letter::{letter, uid};
+use self::listing::Listing;
+use self::meter::Metered;
+use self::quote::plain;
+use super::text::{START_BYTES, start};
+use super::{
+    Cursor, Detail, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal, Source,
+};
+use crate::address::Address;
+use crate::secret::Secret;
+
+pub(crate) use self::quote::quoted;
+
+const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
+const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
+const LIST: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))";
+
+pub(crate) struct Imap {
+    socket: PathBuf,
+}
+
+struct Open {
+    session: Session<Metered>,
+    _place: Place,
+}
+
+impl Imap {
+    pub(crate) fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
+    async fn connect(
+        &self,
+        address: &Address,
+        password: &Secret,
+        place: Place,
+    ) -> Result<Open, Refusal> {
+        let stream = UnixStream::connect(&self.socket)
+            .await
+            .map_err(|error| Refusal::unavailable(format!("no connection: {}", error.kind())))?;
+        let mut client = Client::new(Metered::new(stream));
+        let greeting = client
+            .read_response()
+            .await
+            .map_err(|error| Refusal::unavailable(format!("no greeting: {}", error.kind())))?;
+        let is_ready = greeting.is_some_and(|greeting| {
+            matches!(
+                greeting.parsed(),
+                Response::Data {
+                    status: Status::Ok,
+                    ..
+                }
+            )
+        });
+        if !is_ready {
+            return Err(Refusal::unavailable("the greeting is not OK"));
+        }
+        match client.login(address.as_str(), password.reveal()).await {
+            Ok(session) => Ok(Open {
+                session,
+                _place: place,
+            }),
+            Err((error, _)) => Err(refusal(&error)),
+        }
+    }
+}
+
+#[async_trait]
+impl Source for Imap {
+    async fn sign_in(
+        &self,
+        address: &Address,
+        password: &Secret,
+        place: Place,
+    ) -> Result<Box<dyn Mailbox>, Refusal> {
+        match timeout(SIGN_IN_WITHIN, self.connect(address, password, place)).await {
+            Ok(Ok(open)) => Ok(Box::new(open)),
+            Ok(Err(refusal)) => Err(refusal),
+            Err(_) => Err(Refusal::unavailable("no answer in time")),
+        }
+    }
+}
+
+impl Open {
+    async fn ask(
+        &mut self,
+        command: &str,
+        mut take: impl FnMut(&[u8], &Response<'_>) + Send,
+    ) -> Result<(), Refusal> {
+        self.session.get_mut().refill();
+        let tag = self
+            .session
+            .run_command(command)
+            .await
+            .map_err(|error| refusal(&error))?;
+        loop {
+            let answer = self.session.read_response().await;
+            let answer = answer
+                .map_err(|error| broken(&error))?
+                .ok_or_else(|| Refusal::unavailable("the connection was closed"))?;
+            match answer.parsed() {
+                Response::Done {
+                    tag: own,
+                    status,
+                    outcome,
+                } if *own == tag => return done(status, outcome),
+                response => take(answer.borrow_owner(), response),
+            }
+        }
+    }
+
+    async fn uid_at(&mut self, number: u32) -> Result<u32, Refusal> {
+        let mut found = None;
+        self.ask(&format!("FETCH {number} (UID)"), |_, response| {
+            if let Response::Fetch(own, attributes) = response
+                && *own == number
+            {
+                found = uid(attributes).or(found);
+            }
+        })
+        .await?;
+        found.ok_or_else(|| Refusal::unavailable("a letter has no number"))
+    }
+
+    async fn count_before(&mut self, limit: u32, total: u32) -> Result<u32, Refusal> {
+        let (mut low, mut high) = (0, total);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if self.uid_at(middle).await? < limit {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        Ok(low)
+    }
+}
+
+#[async_trait]
+impl Mailbox for Open {
+    async fn answers(&mut self) -> Result<(), Refusal> {
+        self.ask("NOOP", |_, _| {}).await
+    }
+
+    async fn folders(&mut self) -> Result<Vec<Folder>, Refusal> {
+        let mut listing = Listing::default();
+        self.ask(LIST, |line, response| listing.take(line, response))
+            .await?;
+        Ok(listing.folders())
+    }
+
+    async fn page(
+        &mut self,
+        folder: &FolderName,
+        before: Option<Cursor>,
+        detail: Detail,
+    ) -> Result<Page, Refusal> {
+        let mut total = 0;
+        let mut validity = None;
+        let mut highest_mod_seq = None;
+        let examine = format!("EXAMINE {} (CONDSTORE)", quoted(folder));
+        self.ask(&examine, |_, response| match response {
+            Response::MailboxData(MailboxDatum::Exists(count)) => total = *count,
+            Response::Data { outcome, .. } => match outcome.code {
+                Some(ResponseCode::UidValidity(number)) => validity = Some(number),
+                Some(ResponseCode::HighestModSeq(number)) => highest_mod_seq = Some(number),
+                _ => {}
+            },
+            _ => {}
+        })
+        .await?;
+        let uid_validity =
+            validity.ok_or_else(|| Refusal::unavailable("the folder has no UIDVALIDITY"))?;
+        let high = match before {
+            None => total,
+            Some(before) if before.uid_validity != uid_validity => {
+                return Err(Refusal::FolderChanged);
+            }
+            Some(before) => self.count_before(before.uid, total).await?,
+        };
+        let mut page = Page {
+            uid_validity,
+            highest_mod_seq,
+            total,
+            next: None,
+            letters: Vec::new(),
+        };
+        if high == 0 {
+            return Ok(page);
+        }
+        let low = high.saturating_sub(PAGE - 1).max(1);
+        let structure = match detail {
+            Detail::Whole => " BODYSTRUCTURE",
+            Detail::WithoutStructure => "",
+        };
+        let fetch =
+            format!("FETCH {low}:{high} (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE{structure})");
+        let mut letters = BTreeMap::new();
+        self.ask(&fetch, |line, response| {
+            if let Response::Fetch(number, attributes) = response
+                && (low..=high).contains(number)
+                && let Some(letter) = letter(line, attributes)
+            {
+                letters.insert(*number, letter);
+            }
+        })
+        .await?;
+        if low > 1 {
+            let uid = match letters.get(&low) {
+                Some(letter) => letter.uid,
+                None => self.uid_at(low).await?,
+            };
+            page.next = Some(Cursor { uid_validity, uid });
+        }
+        page.letters = letters.into_values().rev().collect();
+        Ok(page)
+    }
+
+    async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
+        let mut paths = BTreeMap::<String, Vec<String>>::new();
+        for letter in &*letters {
+            if let Some(part) = &letter.text {
+                let uids = paths.entry(part.path.clone()).or_default();
+                uids.push(letter.uid.to_string());
+            }
+        }
+        for (path, uids) in paths {
+            let fetch = format!(
+                "UID FETCH {} (UID BODY.PEEK[{path}]<0.{START_BYTES}>)",
+                uids.join(",")
+            );
+            self.ask(&fetch, |line, response| {
+                let Response::Fetch(_, attributes) = response else {
+                    return;
+                };
+                let own = uid(attributes);
+                let letter = letters.iter_mut().find(|letter| Some(letter.uid) == own);
+                let Some(letter) = letter else {
+                    return;
+                };
+                for attribute in attributes {
+                    if let AttributeValue::BodySection {
+                        data: Some(data), ..
+                    } = attribute
+                        && let Some(part) = &letter.text
+                    {
+                        letter.start = start(&plain(line, data), part);
+                    }
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn sign_out(mut self: Box<Self>) {
+        match timeout(SIGN_OUT_WITHIN, self.session.logout()).await {
+            Ok(Ok(())) => {}
+            _ => tracing::debug!("the mail server did not answer the sign-out"),
+        }
+    }
+}
+
+fn done(status: &Status, outcome: &Outcome<'_>) -> Result<(), Refusal> {
+    match status {
+        Status::Ok => Ok(()),
+        Status::No => match outcome.information.as_deref().and_then(code) {
+            Some("EXPUNGEISSUED") => Ok(()),
+            Some("NONEXISTENT" | "CANNOT") => Err(Refusal::NoFolder),
+            Some(code) => Err(Refusal::unavailable(format!("refused with [{code}]"))),
+            None => Err(Refusal::unavailable("refused without a reason")),
+        },
+        _ => Err(Refusal::unavailable("the command was not understood")),
+    }
+}
+
+fn broken(error: &io::Error) -> Refusal {
+    match error.kind() {
+        io::ErrorKind::Other => Refusal::Unreadable,
+        kind => Refusal::unavailable(format!("the connection broke: {kind}")),
+    }
+}
+
+fn code(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('[')?;
+    let end = rest.find(|mark: char| !mark.is_ascii_alphanumeric() && mark != '-');
+    Some(&rest[..end.unwrap_or(0)])
+}
+
+fn refusal(error: &Error) -> Refusal {
+    match error {
+        Error::No(text) => verdict(text),
+        Error::Bad(_) => Refusal::unavailable("the sign-in was not understood"),
+        Error::Io(error) => Refusal::unavailable(format!("the connection broke: {}", error.kind())),
+        Error::ConnectionLost => Refusal::unavailable("the connection was closed"),
+        _ => Refusal::unavailable("the sign-in was not answered in IMAP"),
+    }
+}
+
+fn verdict(text: &str) -> Refusal {
+    if text.starts_with("code: Some(Alert), info: ") {
+        return Refusal::Denied;
+    }
+    let Some(words) = text.strip_prefix("code: None, info: Some(\"") else {
+        return Refusal::unavailable("the sign-in was refused in an unknown form");
+    };
+    match code(words) {
+        None => Refusal::Denied,
+        Some("AUTHENTICATIONFAILED" | "AUTHORIZATIONFAILED" | "EXPIRED" | "CONTACTADMIN") => {
+            Refusal::Denied
+        }
+        Some(code) => Refusal::unavailable(format!("the sign-in was answered with [{code}]")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use mail_parser::Encoding;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    use super::*;
+    use crate::source::{Places, TextPart};
+
+    async fn place() -> Place {
+        let places = Places::new(NonZeroUsize::MIN);
+        places.for_session().await.unwrap()
+    }
+
+    async fn answered(greeting: &str, answer: &str) -> (Result<(), Refusal>, String) {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("imap.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (greeting, answer) = (format!("{greeting}\r\n"), format!("{answer}\r\n"));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(greeting.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let Some((tag, command)) = line.split_once(' ') else {
+                return line;
+            };
+            let answer = answer.replace("TAG", tag);
+            write.write_all(answer.as_bytes()).await.unwrap();
+            command.to_owned()
+        });
+        let imap = Imap::new(socket);
+        let address = Address::parse("anna@example.org").unwrap();
+        let password = Secret::new("a \"b\" \\c".to_owned());
+        let place = place().await;
+        let outcome = imap.connect(&address, &password, place).await.map(drop);
+        (outcome, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_one_login_with_the_password_quoted() {
+        let (outcome, sent) = answered("* OK ready", "TAG OK [CAPABILITY IMAP4rev1] in").await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(sent, "LOGIN \"anna@example.org\" \"a \\\"b\\\" \\\\c\"\r\n");
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_about_the_password_denies_the_sign_in() {
+        for (answer, is_denied) in [
+            ("TAG NO [AUTHENTICATIONFAILED] Authentication failed.", true),
+            ("TAG NO [CONTACTADMIN] Login disabled.", true),
+            ("TAG NO [ALERT] Refused by a rule.", true),
+            ("TAG NO Login failed.", true),
+            ("TAG NO [SOMETHING-NEW] Login failed.", false),
+            ("TAG NO [PARSE] Login failed.", false),
+            ("TAG NO [UNAVAILABLE] Temporary failure.", false),
+            ("TAG NO [LIMIT] Too many connections.", false),
+            ("TAG BAD Error in IMAP command.", false),
+            ("* BYE Disconnected.", false),
+        ] {
+            let (outcome, _) = answered("* OK ready", answer).await;
+            let refusal = outcome.unwrap_err();
+            assert_eq!(
+                refusal == Refusal::Denied,
+                is_denied,
+                "{answer}: {refusal:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_signed_in_already_is_not_used() {
+        let (outcome, sent) = answered("* PREAUTH ready", "").await;
+        assert!(matches!(outcome, Err(Refusal::Unavailable(_))));
+        assert_eq!(sent, "");
+    }
+
+    #[tokio::test]
+    async fn no_socket_means_the_mail_server_is_away() {
+        let imap = Imap::new(PathBuf::from("/nonexistent/imap.sock"));
+        let address = Address::parse("anna@example.org").unwrap();
+        let password = Secret::new("x".to_owned());
+        let refusal = imap.sign_in(&address, &password, place().await).await;
+        assert!(matches!(refusal.err(), Some(Refusal::Unavailable(_))));
+    }
+
+    async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
+        let (near, far) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let (read, mut write) = far.into_split();
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let answer = match command.starts_with("LOGIN") {
+                    true => "TAG OK in\r\n".to_owned(),
+                    false => answer(command),
+                };
+                let answer = answer.replace("TAG", tag);
+                if write.write_all(answer.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut client = Client::new(Metered::new(near));
+        client.read_response().await.unwrap();
+        let session = client.login("anna", "x").await;
+        let session = session.map_err(|(error, _)| error).unwrap();
+        Open {
+            session,
+            _place: place().await,
+        }
+    }
+
+    const EMPTY: &str = "ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)";
+
+    fn mailbox(uids: Vec<u32>) -> impl Fn(&str) -> String + Send + 'static {
+        move |command| {
+            if command.starts_with("EXAMINE") {
+                let count = uids.len();
+                return format!(
+                    "* {count} EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\n\
+                     * OK [HIGHESTMODSEQ 77] highest\r\nTAG OK [READ-ONLY] done\r\n"
+                );
+            }
+            let (range, items) = command["FETCH ".len()..].split_once(' ').unwrap();
+            let (low, high) = range.split_once(':').unwrap_or((range, range));
+            let mut answer = String::new();
+            for number in low.parse::<usize>().unwrap()..=high.parse().unwrap() {
+                let uid = uids[number - 1];
+                let rest = if items == "(UID)" { "" } else { EMPTY };
+                answer += &format!("* {number} FETCH (UID {uid} {rest}");
+                answer = format!("{})\r\n", answer.trim_end());
+            }
+            answer + "TAG OK done\r\n"
+        }
+    }
+
+    fn inbox() -> FolderName {
+        FolderName::parse("INBOX").unwrap()
+    }
+
+    async fn walked(uids: Vec<u32>, mut before: Option<Cursor>) -> Vec<Vec<u32>> {
+        let mut open = opened(mailbox(uids)).await;
+        let mut pages = Vec::new();
+        loop {
+            let page = open.page(&inbox(), before, Detail::Whole).await.unwrap();
+            pages.push(page.letters.iter().map(|letter| letter.uid).collect());
+            before = page.next;
+            if before.is_none() {
+                return pages;
+            }
+        }
+    }
+
+    fn cursor(uid: u32) -> Option<Cursor> {
+        Some(Cursor {
+            uid_validity: 9,
+            uid,
+        })
+    }
+
+    #[tokio::test]
+    async fn pages_go_from_the_end_to_the_beginning_without_a_gap_or_a_repeat() {
+        for count in [0, 1, 50, 51, 120] {
+            let uids: Vec<u32> = (1..=count).map(|number| number * 3).collect();
+            let pages = walked(uids.clone(), None).await;
+            assert_eq!(pages.len(), (count as usize).div_ceil(50).max(1));
+            let mut all: Vec<_> = pages.concat();
+            all.reverse();
+            assert_eq!(all, uids);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_before_a_letter_that_is_gone_goes_on_where_it_was() {
+        let uids = vec![2, 4, 8, 16, 32];
+        for (before, wanted) in [
+            (1, vec![]),
+            (2, vec![]),
+            (3, vec![2]),
+            (9, vec![8, 4, 2]),
+            (32, vec![16, 8, 4, 2]),
+            (u32::MAX, vec![32, 16, 8, 4, 2]),
+        ] {
+            assert_eq!(walked(uids.clone(), cursor(before)).await, [wanted]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_names_the_state_of_its_folder() {
+        let mut open = opened(mailbox(vec![5, 6])).await;
+        let page = open.page(&inbox(), None, Detail::Whole).await.unwrap();
+        let state = (page.uid_validity, page.highest_mod_seq, page.total);
+        assert_eq!(state, (9, Some(77), 2));
+        let former = Some(Cursor {
+            uid_validity: 8,
+            uid: 6,
+        });
+        let changed = open.page(&inbox(), former, Detail::Whole).await;
+        assert_eq!(changed, Err(Refusal::FolderChanged));
+        let again = open.page(&inbox(), None, Detail::Whole).await.unwrap();
+        assert_eq!(again.letters.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_told_by_its_code_and_nothing_else_of_it_is_kept() {
+        for (answer, refusal) in [
+            ("TAG NO [NONEXISTENT] No such: Secret", Refusal::NoFolder),
+            ("TAG NO [CANNOT] Invalid name: Secret", Refusal::NoFolder),
+            (
+                "TAG NO [SERVERBUG] Secret",
+                Refusal::unavailable("refused with [SERVERBUG]"),
+            ),
+            (
+                "TAG NO Secret",
+                Refusal::unavailable("refused without a reason"),
+            ),
+            (
+                "TAG BAD Secret",
+                Refusal::unavailable("the command was not understood"),
+            ),
+            ("* 1 FETCH ((Secret", Refusal::Unreadable),
+        ] {
+            let mut open = opened(move |_| format!("{answer}\r\n")).await;
+            let page = open.page(&inbox(), None, Detail::Whole).await;
+            assert_eq!(page, Err(refusal), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_an_end_is_not_read_forever() {
+        let line = format!("* OK {}\r\n", "a".repeat(1000));
+        let flood = line.repeat(meter::ANSWER_MAX / line.len() + 2);
+        let mut open = opened(move |_| flood.clone()).await;
+        assert_eq!(open.answers().await, Err(Refusal::Unreadable));
+    }
+
+    #[tokio::test]
+    async fn the_starts_of_texts_are_asked_for_by_their_place_in_the_letter() {
+        let mut open = opened(|command| {
+            let texts = match command {
+                "UID FETCH 5,7 (UID BODY.PEEK[1]<0.1024>)" => {
+                    "* 2 FETCH (UID 7 BODY[1]<0> {5}\r\nseven)\r\n\
+                     * 9 FETCH (FLAGS (\\Seen))\r\n\
+                     * 1 FETCH (UID 5 BODY[1]<0> \"a \\\"b\\\"\")\r\n"
+                }
+                "UID FETCH 6 (UID BODY.PEEK[1.2]<0.1024>)" => {
+                    "* 3 FETCH (UID 6 BODY[1.2]<0> NIL)\r\n"
+                }
+                other => panic!("{other}"),
+            };
+            format!("{texts}TAG OK done\r\n")
+        })
+        .await;
+        let mut letters = Vec::new();
+        for (uid, path) in [(5, Some("1")), (6, Some("1.2")), (7, Some("1")), (8, None)] {
+            let line = format!("* 1 FETCH (UID {uid} {EMPTY})\r\n");
+            let (_, response) = Response::parse(line.as_bytes()).unwrap();
+            let Response::Fetch(_, attributes) = response else {
+                panic!("not a letter");
+            };
+            let mut letter = letter(line.as_bytes(), &attributes).unwrap();
+            letter.text = path.map(|path| TextPart {
+                path: path.to_owned(),
+                encoding: Encoding::None,
+                charset: String::new(),
+                is_html: false,
+            });
+            letters.push(letter);
+        }
+        open.text_start(&mut letters).await.unwrap();
+        let starts: Vec<_> = letters.iter().map(|one| one.start.as_str()).collect();
+        assert_eq!(starts, ["a \"b\"", "", "seven", ""]);
+    }
+}

@@ -1,10 +1,12 @@
 use schemars::{Schema, schema_for};
 
-use crate::http::wire::{Failure, Me, SignIn};
+use crate::http::wire::{Failure, Folders, Letters, Me, SignIn};
 
-pub fn schemas() -> [(&'static str, Schema); 3] {
+pub fn schemas() -> [(&'static str, Schema); 5] {
     [
         ("Failure", schema_for!(Failure)),
+        ("Folders", schema_for!(Folders)),
+        ("Letters", schema_for!(Letters)),
         ("Me", schema_for!(Me)),
         ("SignIn", schema_for!(SignIn)),
     ]

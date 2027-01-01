@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::secret::Secret;
+use crate::source::{Folder, Letter, Page};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -24,6 +25,36 @@ pub(crate) struct SignIn {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Me {
     pub(crate) address: String,
+    #[serde(rename = "box")]
+    pub(crate) number: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Folders {
+    pub(crate) folders: Vec<Folder>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Letters {
+    uid_validity: u32,
+    highest_mod_seq: Option<String>,
+    total: u32,
+    next: Option<String>,
+    letters: Vec<Letter>,
+}
+
+impl From<Page> for Letters {
+    fn from(page: Page) -> Self {
+        Self {
+            uid_validity: page.uid_validity,
+            highest_mod_seq: page.highest_mod_seq.map(|number| number.to_string()),
+            total: page.total,
+            next: page.next.map(|next| next.to_string()),
+            letters: page.letters,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -38,6 +69,8 @@ pub(crate) enum Code {
     MailUnavailable,
     TooSlow,
     SignedOut,
+    NoFolder,
+    FolderChanged,
     Internal,
 }
 
@@ -65,7 +98,8 @@ impl Failure {
         match self.code {
             Code::BadRequest => StatusCode::BAD_REQUEST,
             Code::WrongOrigin => StatusCode::FORBIDDEN,
-            Code::NotFound => StatusCode::NOT_FOUND,
+            Code::NotFound | Code::NoFolder => StatusCode::NOT_FOUND,
+            Code::FolderChanged => StatusCode::CONFLICT,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
             Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,

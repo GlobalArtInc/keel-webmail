@@ -11,17 +11,21 @@ repository = "https://github.com/GlobalArtInc/keel-webmail"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.dependencies]
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
-axum = { version = "0.8", default-features = false, features = ["json"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
+encodify = "1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
 keel-webmail = { path = "crates/webmail" }
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+mail-parser = { version = "1.1.2", features = ["full_encoding"] }
 ring = "0.17"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

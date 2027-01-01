@@ -15,6 +15,7 @@ ODD='naïve "café" \ straße'
 FAILED='{"code":"sign_in_failed"}'
 SIGNED_OUT='{"code":"signed_out"}'
 AWAY='{"code":"mail_unavailable"}'
+READER=reader@example.org
 PID=
 broken=0
 
@@ -87,6 +88,39 @@ sessions() {
   find "$STATE/sessions" -type f | wc -l
 }
 
+seed() {
+  local folder=$1 from=$2 to=$3
+  perl -e '
+    my ($dir, $from, $to) = @ARGV;
+    for my $number ($from .. $to) {
+      open my $file, ">", sprintf("%s/cur/%d.M%d.stand:2,%s", $dir, 1700000000 + $number, $number, $number % 2 ? "S" : "") or die $!;
+      print $file "From: Boris <boris\@example.org>\r\nTo: Reader <reader\@example.org>\r\n",
+        "Subject: Letter $number\r\nDate: Fri, 01 Jan 2027 10:00:00 +0000\r\n\r\nThe text of $number.\r\n";
+    }' "/var/vmail/$READER/Maildir/$folder" "$from" "$to"
+  chown -R vmail:vmail "/var/vmail/$READER"
+}
+
+letters() {
+  local name=$1 folder=$2 before=${3:-}
+  ask "$name" "m/$box/letters" "$reader" -G --data-urlencode "folder=$folder" ${before:+--data-urlencode "before=$before"}
+}
+
+uids() {
+  jq -r '.letters[].uid' "$WORK/$1.body"
+}
+
+field() {
+  jq -r "$2" "$WORK/$1.body"
+}
+
+connections() {
+  pgrep -c -x imap
+}
+
+in_time() {
+  awk '{ print ($1 <= 0.3) ? "in time" : "late: " $1 }' "$WORK/$1.time"
+}
+
 trap 'if [ $? -ne 0 ]; then tail -n 40 "$JOURNAL" /var/log/dovecot.log; fi' EXIT
 
 install -d -m 0750 -o root -g keel-webmail /run/keel-mail
@@ -140,8 +174,8 @@ same "the time of a refusal does not tell the reason" \
     END { print (low >= 3 && high - low <= 0.3) ? "even" : "uneven" }')" even
 same "no session was left by them" "$(sessions)" 0
 
-same "the right password signs in" "$(sign_in one anna@example.org "$RIGHT") $(body one)" \
-  '200 {"address":"anna@example.org"}'
+same "the right password signs in" "$(sign_in one anna@example.org "$RIGHT") $(field one .address)" \
+  "200 anna@example.org"
 one=$(jar one)
 echo "     signed in after: $(cat "$WORK/one.time")"
 same "the failures before it do not slow it" "$(awk '{ print ($1 < 2) ? "fast" : "slow" }' "$WORK/one.time")" fast
@@ -150,7 +184,7 @@ same "the cookie keeps to the host" \
 same "the session is known" "$(ask me me "$one")" 200
 same "a password with quotes and other letters signs in" "$(sign_in odd odd@example.org "$ODD")" 200
 same "on a name of its own the domain is added" \
-  "$(HOST_NAME=webmail.example.org sign_in own anna "$RIGHT") $(body own)" '200 {"address":"anna@example.org"}'
+  "$(HOST_NAME=webmail.example.org sign_in own anna "$RIGHT") $(field own .address)" "200 anna@example.org"
 same "sign-out ends the session" "$(change out sign-out "$(jar own)") $(ask me me "$(jar own)") $(body me)" \
   "204 401 $SIGNED_OUT"
 
@@ -162,6 +196,99 @@ same "a second browser signs in" "$(sign_in two anna@example.org "$RIGHT")" 200
 two=$(jar two)
 same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 204
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
+
+mailbox "$READER" "$RIGHT"
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Deep Big
+seed "" 1 120
+same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
+reader=$(jar reader)
+box=$(field reader .box)
+same "the folders are listed" "$(ask folders "m/$box/folders" "$reader")" 200
+same "the folders have their roles" \
+  "$(field folders '[.folders[] | select(.role) | "\(.folder)=\(.role)"] | sort | join(" ")')" \
+  "Archive=archive Drafts=drafts INBOX=inbox Junk=junk Sent=sent Trash=trash"
+same "the letters of a folder are counted" \
+  "$(field folders '.folders[] | select(.folder == "INBOX") | "\(.total) \(.unread)"')" "120 60"
+same "a folder with Cyrillic letters has its name" \
+  "$(field folders '.folders[] | select(.folder == "Счета") | "\(.name) \(.total)"')" "Счета 0"
+same "a folder inside another one names it" \
+  "$(field folders '.folders[] | select(.name == "Plans") | "\(.folder) \(.parent)"')" "Work.Plans Work"
+same "a parent that is no folder cannot be opened" \
+  "$(field folders '.folders[] | select(.folder == "Work") | .canOpen')" false
+same "a folder with quotes and a backslash opens" \
+  "$(letters odd_name 'R&D "x" \y') $(field odd_name .total)" "200 0"
+same "an empty folder is an empty page" \
+  "$(letters empty Empty) $(field empty '"\(.total) \(.next) \(.letters | length)"')" "200 0 null 0"
+same "a folder that is not there is told" "$(letters none Nowhere) $(body none)" '404 {"code":"no_folder"}'
+
+same "the first page is the end of the folder" "$(letters p1 INBOX) $(field p1 '.letters | length')" "200 50"
+same "a letter is shown with what its headers say" \
+  "$(field p1 '.letters[0] | "\(.subject)|\(.from.name)|\(.from.address)|\(.to[0].address)|\(.start)|\(.flags)"')" \
+  "Letter 120|Boris|boris@example.org|$READER|The text of 120.|[]"
+printf 'From: Clara <clara@example.org>\r\nSubject: =?koi8-r?Q?=F0=D2=C9=D7=C5=D4?=\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=windows-1251\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<style>p{}</style><p>=CF=F0=E8=E2=E5=F2, <b>Anna</b></p>\r\n' |
+  doveadm save -u "$READER" -m INBOX
+doveadm expunge -u "$READER" mailbox INBOX uid "$(uids p1 | tail -n 1)"
+same "the second page is asked for after a letter came and one went" "$(letters p2 INBOX "$(field p1 .next)")" 200
+same "the third page is the beginning" "$(letters p3 INBOX "$(field p2 .next)") $(field p3 .next)" "200 null"
+same "the pages have neither a gap nor a repeat" "$(for page in p1 p2 p3; do uids "$page"; done | paste -sd' ')" \
+  "$(seq 120 -1 1 | paste -sd' ')"
+same "the new letter is on the first page, decoded" \
+  "$(letters p1 INBOX) $(field p1 '.letters[0] | "\(.subject)|\(.start)"')" "200 Привет|Привет, Anna"
+
+seed .Счета 1 60
+letters before Счета >/dev/null
+former=$(field before .next)
+sleep 1.1
+doveadm mailbox delete -u "$READER" Счета
+doveadm mailbox create -u "$READER" Счета
+same "a folder made anew is told apart" "$(letters changed Счета "$former") $(body changed)" \
+  '409 {"code":"folder_changed"}'
+
+perl -e '
+  my ($home) = @ARGV;
+  sub letter {
+    my ($folder, $number, $text) = @_;
+    open my $file, ">", "$home/Maildir/.$folder/cur/$number.M$number.stand:2," or die $!;
+    print $file $text;
+  }
+  my $deep = "From: d\@example.org\r\nSubject: deep\r\n";
+  $deep .= "Content-Type: multipart/mixed; boundary=\"b$_\"\r\n\r\n--b$_\r\n" for 1 .. 300;
+  letter("Deep", 1, $deep . "Content-Type: text/plain\r\n\r\nbottom\r\n");
+  letter("Deep", 2, "From: \"a\xe9\\\" b\" <c\@\r\nTo: undisclosed-recipients:;\r\nSubject: caf\xe9 \\ \"q\"\r\n" .
+    "Content-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed\r\n\r\n");
+  letter("Deep", 3, "");
+  my $wide = "From: w\@example.org\r\nSubject: wide\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n";
+  $wide .= "--b\r\nContent-Type: image/png; name=\"" . ("n" x 900) . "\"\r\n\r\nx\r\n" for 1 .. 5000;
+  letter("Hostile", 1, $wide);
+' "/var/vmail/$READER"
+chown -R vmail:vmail "/var/vmail/$READER"
+same "letters nested deeply or broken do not stop a page" \
+  "$(letters deep Deep) $(field deep '[.letters[].subject] | join("|")')" '200 |caf� \ "q"|deep'
+same "a letter with a structure too long to read is still shown" \
+  "$(letters hostile Hostile) $(field hostile '.letters[0].subject')" "200 wide"
+echo "     it took: $(cat "$WORK/hostile.time")"
+
+seed .Big 1 100000
+echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
+validity=$(field cold .uidValidity)
+letters warm Big "$validity.50000" >/dev/null
+same "the last page of 100000 letters" "$(letters end Big) $(in_time end)" "200 in time"
+same "a page in the middle of them" \
+  "$(letters middle Big "$validity.50000") $(in_time middle) $(uids middle | head -n 1)" "200 in time 49999"
+echo "     they took: $(cat "$WORK/end.time") and $(cat "$WORK/middle.time")"
+same "the folders beside it" "$(ask folders "m/$box/folders" "$reader") $(in_time folders)" "200 in time"
+
+same "one connection is kept between requests" "$(connections)" 1
+doveadm kick "$READER" >/dev/null || true
+same "a connection the mail server closed is replaced" "$(letters kicked INBOX)" 200
+same "another session does not open this mailbox" \
+  "$(ask stranger "m/$box/folders" "$(jar odd)") $(body stranger)" '404 {"code":"not_found"}'
+same "the reader signs out" "$(change out sign-out "$reader")" 204
+sleep 1
+same "no connection is left after it" "$(connections)" 0
+for hidden in "Letter 1" Привет "The text" Счета boris@ clara@; do
+  same "nothing of the letters is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
+done
 
 sign_in one anna@example.org "$RIGHT" >/dev/null
 sign_in two anna@example.org "$RIGHT" >/dev/null

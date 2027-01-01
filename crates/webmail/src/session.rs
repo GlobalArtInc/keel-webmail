@@ -75,12 +75,14 @@ impl Key {
 
 pub(crate) struct Session {
     pub(crate) name: Digest,
+    pub(crate) number: String,
     pub(crate) address: Address,
     pub(crate) password: Secret,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Content {
+    number: String,
     address: String,
     #[serde(serialize_with = "revealed")]
     password: Secret,
@@ -161,10 +163,12 @@ impl Sessions {
         address: &Address,
         password: &Secret,
         remember: bool,
-    ) -> io::Result<Key> {
+    ) -> io::Result<(Key, String)> {
         let key = Key::fresh()?;
+        let number = Token::<16>::fresh()?.text().to_string();
         let now = (self.clock)();
         let content = Content {
+            number: number.clone(),
             address: address.as_str().to_owned(),
             password: password.clone(),
             ring: None,
@@ -173,7 +177,7 @@ impl Sessions {
             remember,
         };
         self.store.add(&key.name(), &content.seal(&key)?, MOST)?;
-        Ok(key)
+        Ok((key, number))
     }
 
     pub(crate) fn resume(&self, key: &Key) -> io::Result<Option<Session>> {
@@ -198,16 +202,20 @@ impl Sessions {
         }
         Ok(Address::parse(&content.address).map(|address| Session {
             name,
+            number: content.number,
             address,
             password: content.password,
         }))
     }
 
-    pub(crate) fn end(&self, key: &Key) -> io::Result<()> {
+    pub(crate) fn end(&self, key: &Key) -> io::Result<bool> {
         let name = key.name();
         match self.store.get(&name)? {
-            Some(record) if Content::open(key, &record).is_some() => self.store.remove(&name),
-            _ => Ok(()),
+            Some(record) if Content::open(key, &record).is_some() => {
+                self.store.remove(&name)?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -252,7 +260,10 @@ mod tests {
         fn begin(&self, address: &str, remember: bool) -> Key {
             let address = Address::parse(address).unwrap();
             let password = Secret::new("correct horse".to_owned());
-            self.sessions.begin(&address, &password, remember).unwrap()
+            self.sessions
+                .begin(&address, &password, remember)
+                .unwrap()
+                .0
         }
 
         fn is_open(&self, key: &Key) -> bool {
@@ -276,6 +287,19 @@ mod tests {
         let session = bench.sessions.resume(&again).unwrap().unwrap();
         assert_eq!(session.address.as_str(), "anna@example.org");
         assert_eq!(session.password.reveal(), "correct horse");
+    }
+
+    #[test]
+    fn every_session_has_a_number_of_its_own_and_keeps_it() {
+        let bench = Bench::new();
+        let (first, second) = (
+            bench.begin("anna@example.org", false),
+            bench.begin("anna@example.org", false),
+        );
+        let number = |key: &Key| bench.sessions.resume(key).unwrap().unwrap().number;
+        assert_eq!(number(&first).len(), 22);
+        assert_eq!(number(&first), number(&first));
+        assert_ne!(number(&first), number(&second));
     }
 
     #[test]
@@ -351,7 +375,7 @@ mod tests {
             secret: Token::fresh().unwrap(),
         };
         assert!(!bench.is_open(&stranger));
-        bench.sessions.end(&stranger).unwrap();
+        assert!(!bench.sessions.end(&stranger).unwrap());
         assert!(bench.is_open(&key));
     }
 
@@ -394,6 +418,7 @@ mod tests {
     fn the_content_has_a_place_for_the_key_of_the_ring() {
         let key = Key::fresh().unwrap();
         let content = Content {
+            number: "number".to_owned(),
             address: "anna@example.org".to_owned(),
             password: Secret::new("correct horse".to_owned()),
             ring: Some(Secret::new("ring".to_owned())),

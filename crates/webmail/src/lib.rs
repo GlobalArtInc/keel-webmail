@@ -2,7 +2,10 @@ mod address;
 mod browsers;
 mod checks;
 mod config;
+mod connections;
 pub mod contracts;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 mod guard;
 mod http;
 mod secret;
