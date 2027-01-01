@@ -7,6 +7,8 @@ RUN apt-get update \
 RUN useradd --system --user-group --no-create-home --shell /usr/sbin/nologin keel-webmail \
  && useradd --system --user-group --home-dir /var/vmail --create-home --shell /usr/sbin/nologin vmail
 
+RUN sed -i 's/^!include auth-system/#&/' /etc/dovecot/conf.d/10-auth.conf
+
 COPY dovecot.conf /etc/dovecot/conf.d/90-stand.conf
 COPY stand.sh /stand/stand.sh
 

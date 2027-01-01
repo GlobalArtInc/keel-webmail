@@ -111,6 +111,8 @@ mailbox idle@example.org "$RIGHT" nologin=y
 dovecot
 same "dovecot wants TLS for passwords elsewhere" "$(doveconf -h auth_allow_cleartext)" no
 
+same "only the mailboxes are asked about a password" "$(doveconf -n | grep -c "^passdb")" 1
+
 sed 's/^base_path:.*/base_path: webmail/' "$CONFIG" >"$WORK/wrong.yaml"
 if "$PROGRAM" serve --config "$WORK/wrong.yaml" 2>"$WORK/wrong"; then
   same "a wrong setting stops the program" started refused

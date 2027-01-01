@@ -57,6 +57,10 @@ service anvil {
 This holds for every other port of that Dovecot too. What is left there is its fixed delay of 2
 seconds for each failure.
 
+Dovecot should ask only about its mailboxes. Debian includes `auth-system.conf.ext`, so PAM is asked
+first about every address. That slows each sign-in by one to two seconds and takes a refused one past
+the 3 seconds that hide its reason.
+
 ## API
 
 Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contracts).
