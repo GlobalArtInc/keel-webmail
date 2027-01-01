@@ -73,3 +73,16 @@ export async function openLetter(page: Page, subject: string): Promise<void> {
   await row(page, subject).locator('.hit').click();
   await expect(page.getByTestId('letter')).toBeVisible();
 }
+
+export type Doing = 'archive' | 'delete' | 'spam' | 'mark-unread';
+
+export async function act(page: Page, doing: Doing): Promise<void> {
+  const button = page.getByTestId(doing);
+  if (await button.isVisible()) {
+    await button.click();
+    return;
+  }
+  await page.locator('phx-toolbar .more').click();
+  const key = `webmail.letter.${doing.replace('-', '_')}`;
+  await page.getByRole('menuitem', { name: key, exact: true }).click();
+}

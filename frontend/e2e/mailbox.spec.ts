@@ -109,15 +109,15 @@ test('archives, deletes, reports spam and stars', async ({ page, mail }) => {
   await openLetter(page, GLAZE);
   await page.getByTestId('letter-star').click();
   await expect(page.getByTestId('letter-star')).toHaveAttribute('aria-pressed', 'false');
-  await page.getByTestId('archive').click();
+  await act(page, 'archive');
   await expect(row(page, GLAZE)).toHaveCount(0);
 
   await openLetter(page, 'Photos from the open studio day');
-  await page.getByTestId('delete').click();
+  await act(page, 'delete');
   await expect(row(page, 'Photos from the open studio day')).toHaveCount(0);
 
   await openLetter(page, 'Invoice 2027-0113');
-  await page.getByTestId('spam').click();
+  await act(page, 'spam');
   await expect(row(page, 'Invoice 2027-0113')).toHaveCount(0);
 
   await row(page, THURSDAY).getByTestId('row-star').click();
@@ -136,7 +136,7 @@ test('archives, deletes, reports spam and stars', async ({ page, mail }) => {
 test('marks a letter unread and returns to the list', async ({ page, mail }) => {
   await enter(page, mail);
   await openLetter(page, GLAZE);
-  await page.getByTestId('mark-unread').click();
+  await act(page, 'mark-unread');
   await expect(page.getByTestId('letter')).toHaveCount(0);
   await expect(row(page, GLAZE)).toHaveClass(/unread/);
   await expect(badge(page, 'INBOX')).toHaveText('4');
@@ -159,7 +159,7 @@ test('asks before deleting from the trash, and offers no spam or archive without
   ]);
   await enter(page, mail);
   await openLetter(page, GLAZE);
-  await expect(page.getByTestId('delete')).toBeVisible();
+  await expect(page.getByTestId('delete')).toBeAttached();
   await expect(page.getByTestId('archive')).toHaveCount(0);
   await expect(page.getByTestId('spam')).toHaveCount(0);
   if (isNarrow(page)) {
@@ -168,7 +168,7 @@ test('asks before deleting from the trash, and offers no spam or archive without
 
   await chooseFolder(page, 'Trash');
   await openLetter(page, 'Sunday lunch');
-  await page.getByTestId('delete').click();
+  await act(page, 'delete');
   const question = page.locator('phx-confirm');
   await expect(question).toBeVisible();
   expect(deeds(mail)).toEqual([]);
@@ -181,7 +181,7 @@ test('brings a letter back when it could not be deleted', async ({ page, mail })
   await enter(page, mail);
   mail.refuseAct = { code: 'no_trash' };
   await openLetter(page, GLAZE);
-  await page.getByTestId('delete').click();
+  await act(page, 'delete');
   await expect(page.getByText('webmail.error.no_trash')).toBeVisible();
   await expect(row(page, GLAZE)).toBeVisible();
 });
