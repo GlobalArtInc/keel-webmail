@@ -1,0 +1,23 @@
+{
+  "@csstools/color-helpers": ["MIT-0"],
+  "@isaacs/nonrecursive-glob-match": ["BlueOak-1.0.0"],
+  "argparse": ["Python-2.0", "PSF-2.0"],
+  "axe-core": ["MPL-2.0"],
+  "caniuse-lite": ["CC-BY-4.0"],
+  "chownr": ["BlueOak-1.0.0"],
+  "glob": ["BlueOak-1.0.0"],
+  "graceful-fs": ["BlueOak-1.0.0"],
+  "isexe": ["BlueOak-1.0.0"],
+  "jackspeak": ["BlueOak-1.0.0"],
+  "lru-cache": ["BlueOak-1.0.0"],
+  "minimatch": ["BlueOak-1.0.0"],
+  "minipass": ["BlueOak-1.0.0"],
+  "minipass-flush": ["BlueOak-1.0.0"],
+  "package-json-from-dist": ["BlueOak-1.0.0"],
+  "path-scurry": ["BlueOak-1.0.0"],
+  "sax": ["BlueOak-1.0.0"],
+  "spdx-exceptions": ["CC-BY-3.0"],
+  "spdx-license-ids": ["CC0-1.0"],
+  "tar": ["BlueOak-1.0.0"],
+  "yallist": ["BlueOak-1.0.0"]
+}

@@ -1,0 +1,74 @@
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "newProjectRoot": "apps",
+  "cli": {
+    "analytics": false,
+    "packageManager": "pnpm"
+  },
+  "projects": {
+    "webmail": {
+      "projectType": "application",
+      "root": "apps/webmail",
+      "sourceRoot": "apps/webmail/src",
+      "prefix": "mail",
+      "architect": {
+        "build": {
+          "builder": "@angular-devkit/build-angular:application",
+          "options": {
+            "outputPath": {
+              "base": "dist/webmail",
+              "browser": ""
+            },
+            "index": "apps/webmail/src/index.html",
+            "browser": "apps/webmail/src/main.ts",
+            "polyfills": ["zone.js"],
+            "tsConfig": "apps/webmail/tsconfig.app.json",
+            "assets": [
+              { "glob": "**/*", "input": "apps/webmail/public" },
+              { "glob": "*.json", "input": "words", "output": "words" }
+            ],
+            "styles": [
+              "node_modules/@fontsource/ibm-plex-sans/400.css",
+              "node_modules/@fontsource/ibm-plex-sans/500.css",
+              "node_modules/@fontsource/ibm-plex-sans/600.css",
+              "node_modules/@globalart/phoenix-ui/styles/phoenix-ui.css",
+              "apps/webmail/src/styles.css"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "1.5mB",
+                  "maximumError": "2.1mB"
+                },
+                {
+                  "type": "anyComponentStyle",
+                  "maximumWarning": "8kB",
+                  "maximumError": "16kB"
+                }
+              ],
+              "outputHashing": "all",
+              "optimization": {
+                "scripts": true,
+                "styles": {
+                  "minify": true,
+                  "inlineCritical": false
+                },
+                "fonts": false
+              }
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        }
+      }
+    }
+  }
+}
