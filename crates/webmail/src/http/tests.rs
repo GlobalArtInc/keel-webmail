@@ -15,7 +15,8 @@ use crate::config::Limits;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
-    Cursor, Detail, Flag, Folder, FolderName, Letter, Mailbox, Page, Person, Place, Role, Source,
+    Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Page, Person,
+    Place, Role, Since, Source,
 };
 
 const START: u64 = 1_800_000_000;
@@ -127,6 +128,34 @@ impl Mailbox for Opened {
                 letters: vec![letter(uid)],
             }),
         }
+    }
+
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal> {
+        self.still()?;
+        if since.uid_validity != 9 {
+            return Err(Refusal::FolderChanged);
+        }
+        if folder.as_str() == "Hostile" && detail == Detail::Whole {
+            return Err(Refusal::Unreadable);
+        }
+        let changed = since.shown.map(|(from, _)| Flagged {
+            uid: from,
+            flags: vec![Flag::Flagged],
+        });
+        Ok(Difference {
+            uid_validity: 9,
+            highest_mod_seq: since.mod_seq.map(|known| known + 1),
+            total: 2,
+            changed: changed.into_iter().collect(),
+            vanished: since.shown.map(|(_, to)| to).into_iter().collect(),
+            added: vec![letter(8)],
+            reload: false,
+        })
     }
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
@@ -674,6 +703,54 @@ async fn a_question_about_letters_is_checked_before_it_is_asked() {
     ] {
         let answer = site.get(&format!("{own}/letters?{query}"), &jar).await;
         assert_eq!(answer.code(), code);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_changes_of_a_folder_are_answered_as_the_contract_says() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    for (query, code) in [
+        ("folder=INBOX", (400, "bad_request")),
+        ("folder=INBOX&uidValidity=9&since=x", (400, "bad_request")),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=1",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=3&to=2",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=9&since=5&from=0&to=2",
+            (400, "bad_request"),
+        ),
+        (
+            "folder=INBOX&uidValidity=8&since=5",
+            (409, "folder_changed"),
+        ),
+    ] {
+        let answer = site
+            .get(&format!("{own}/letters/changes?{query}"), &jar)
+            .await;
+        assert_eq!(answer.code(), code, "{query}");
+    }
+    for folder in ["INBOX", "Hostile"] {
+        let path = format!(
+            "{own}/letters/changes?folder={folder}&uidValidity=9&since=1152921504606846976&from=3&to=7"
+        );
+        let answer = site.get(&path, &jar).await;
+        assert_eq!(answer.body["added"][0]["start"], "Hi there");
+        let mut body = answer.body;
+        body["added"] = json!([]);
+        assert_eq!(
+            body,
+            json!({
+                "uidValidity": 9, "highestModSeq": "1152921504606846977", "total": 2,
+                "changed": [{ "uid": 3, "flags": ["flagged"] }], "vanished": [7],
+                "added": [], "reload": false,
+            })
+        );
     }
 }
 

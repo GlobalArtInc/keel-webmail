@@ -135,6 +135,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/me", get(me))
         .route("/api/m/{box}/folders", get(reading::folders))
         .route("/api/m/{box}/letters", get(reading::letters))
+        .route("/api/m/{box}/letters/changes", get(reading::changes))
         .method_not_allowed_fallback(wrong_method);
     let whole = if shared.base.is_root() {
         api

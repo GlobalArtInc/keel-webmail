@@ -80,6 +80,7 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits, at most once in `recheck_seconds` |
 | `GET m/{box}/folders` | none | `200` with `Folders` |
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
+| `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
 
 Every failure is a `Failure` with a `code`.
 
@@ -90,7 +91,8 @@ Every failure is a `Failure` with a `code`.
   on the password. It counts as no failed attempt and ends no session.
 - `too_slow`: the request took longer than 30 seconds.
 - `no_folder`: there is no such folder, or it cannot be opened.
-- `folder_changed`: `before` belongs to a folder that was made anew since. Start from its end again.
+- `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
+  its end again.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -113,6 +115,14 @@ A page of letters goes from the newest to the oldest. `next` is passed back as `
 after it, and is `null` on the last one. It names a letter, not a position, so letters that arrive or
 go in between neither repeat nor hide another one. `highestModSeq` is a string, since it may not fit
 the numbers of a browser. It is never ahead of the letters beside it.
+
+`changes` tells what happened to a page since it was read. `since` is the `highestModSeq` of the last
+answer, `from` and `to` the smallest and the largest `uid` the browser shows; an empty folder is asked
+about without them. `changed` and `vanished` are about the letters between them, `added` are the whole
+letters after `to`, the newest first. `reload: true` comes with empty lists and means that the folder
+has to be read again: the mail server keeps no numbers of changes, over 50 letters are new, or over
+1000 changed or went. An answer may tell something the browser knows already, and never leaves out a
+change.
 
 `subject`, `name` and `address` are text of up to 1000 characters. `subject` and `name` are decoded
 from RFC 2047, and what cannot be decoded is shown as U+FFFD. `address` is never decoded: an encoded

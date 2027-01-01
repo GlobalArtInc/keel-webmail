@@ -126,6 +126,31 @@ pub(crate) struct Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Since {
+    pub(crate) uid_validity: u32,
+    pub(crate) mod_seq: Option<u64>,
+    pub(crate) shown: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Flagged {
+    pub(crate) uid: u32,
+    pub(crate) flags: Vec<Flag>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Difference {
+    pub(crate) uid_validity: u32,
+    pub(crate) highest_mod_seq: Option<u64>,
+    pub(crate) total: u32,
+    pub(crate) changed: Vec<Flagged>,
+    pub(crate) vanished: Vec<u32>,
+    pub(crate) added: Vec<Letter>,
+    pub(crate) reload: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detail {
     Whole,
     Bounded,
@@ -153,6 +178,13 @@ pub(crate) trait Mailbox: Send {
         before: Option<Cursor>,
         detail: Detail,
     ) -> Result<Page, Refusal>;
+
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal>;
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal>;
 
@@ -203,6 +235,15 @@ pub(crate) mod testing {
             _: Option<Cursor>,
             _: Detail,
         ) -> Result<Page, Refusal> {
+            Err(Refusal::NoFolder)
+        }
+
+        async fn changes(
+            &mut self,
+            _: &FolderName,
+            _: Since,
+            _: Detail,
+        ) -> Result<Difference, Refusal> {
             Err(Refusal::NoFolder)
         }
 

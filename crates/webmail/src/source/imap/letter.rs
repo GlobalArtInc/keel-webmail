@@ -21,7 +21,7 @@ pub(super) fn fill(letter: &mut Letter, line: &[u8], attributes: &[AttributeValu
         match attribute {
             AttributeValue::Uid(uid) => letter.uid = *uid,
             AttributeValue::Flags(flags) => {
-                letter.flags = flags.iter().filter_map(|name| flag(name)).collect();
+                letter.flags = known(flags);
             }
             AttributeValue::InternalDate(date) => letter.received = moment(date),
             AttributeValue::Rfc822Size(size) => letter.size = *size,
@@ -95,6 +95,10 @@ pub(super) fn uid(attributes: &[AttributeValue<'_>]) -> Option<u32> {
         AttributeValue::Uid(uid) => Some(*uid),
         _ => None,
     })
+}
+
+pub(super) fn known(flags: &[Cow<'_, str>]) -> Vec<Flag> {
+    flags.iter().filter_map(|name| flag(name)).collect()
 }
 
 fn flag(name: &str) -> Option<Flag> {

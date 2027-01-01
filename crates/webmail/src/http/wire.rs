@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::secret::Secret;
-use crate::source::{Folder, Letter, Page};
+use crate::source::{Difference, Flagged, Folder, Letter, Page};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -53,6 +53,32 @@ impl From<Page> for Letters {
             total: page.total,
             next: page.next.map(|next| next.to_string()),
             letters: page.letters,
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Changes {
+    uid_validity: u32,
+    highest_mod_seq: Option<String>,
+    total: u32,
+    changed: Vec<Flagged>,
+    vanished: Vec<u32>,
+    added: Vec<Letter>,
+    reload: bool,
+}
+
+impl From<Difference> for Changes {
+    fn from(difference: Difference) -> Self {
+        Self {
+            uid_validity: difference.uid_validity,
+            highest_mod_seq: difference.highest_mod_seq.map(|number| number.to_string()),
+            total: difference.total,
+            changed: difference.changed,
+            vanished: difference.vanished,
+            added: difference.added,
+            reload: difference.reload,
         }
     }
 }

@@ -1,3 +1,4 @@
+mod changes;
 mod letter;
 mod listing;
 mod meter;
@@ -11,7 +12,8 @@ use std::time::Duration;
 
 use async_imap::error::Error;
 use async_imap::imap_proto::{
-    AttributeValue, MailboxDatum, Outcome, Response, ResponseCode, Status, StatusAttribute,
+    AttributeValue, Capability, MailboxDatum, Outcome, Response, ResponseCode, Status,
+    StatusAttribute,
 };
 use async_imap::{Client, Session};
 use async_trait::async_trait;
@@ -25,7 +27,8 @@ use self::numbers::set;
 use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
-    Cursor, Detail, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal, Source,
+    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal,
+    Since, Source,
 };
 use crate::address::Address;
 use crate::secret::Secret;
@@ -51,6 +54,7 @@ struct Examined {
 
 struct Open {
     session: Session<Metered>,
+    tells_vanished: Option<bool>,
     examined: Option<Examined>,
     _place: Place,
 }
@@ -89,6 +93,7 @@ impl Imap {
         match client.login(address.as_str(), password.reveal()).await {
             Ok(session) => Ok(Open {
                 session,
+                tells_vanished: None,
                 examined: None,
                 _place: place,
             }),
@@ -125,6 +130,16 @@ impl Examined {
         match response {
             Response::MailboxData(MailboxDatum::Exists(count)) => self.total = *count,
             Response::Expunge(_) => self.total = self.total.saturating_sub(1),
+            Response::Vanished {
+                earlier: false,
+                uids,
+            } => {
+                let count = uids.iter().fold(0_u32, |count, run| {
+                    let more = run.end().abs_diff(*run.start()).saturating_add(1);
+                    count.saturating_add(more)
+                });
+                self.total = self.total.saturating_sub(count);
+            }
             Response::MailboxData(MailboxDatum::Status { status, .. }) => {
                 for attribute in status {
                     if let StatusAttribute::HighestModSeq(number) = attribute {
@@ -192,6 +207,22 @@ impl Open {
         }
     }
 
+    async fn enable(&mut self) -> Result<(), Refusal> {
+        if self.tells_vanished.is_none() {
+            let mut is_enabled = false;
+            self.reply("ENABLE QRESYNC", |_, response| {
+                if let Response::Capabilities(enabled) = response {
+                    is_enabled = enabled.iter().any(|one| {
+                        matches!(one, Capability::Atom(name) if name.eq_ignore_ascii_case("QRESYNC"))
+                    });
+                }
+            })
+            .await?;
+            self.tells_vanished = Some(is_enabled);
+        }
+        Ok(())
+    }
+
     async fn is_still_open(&mut self, folder: &FolderName) -> Result<bool, Refusal> {
         let examined = self.examined.as_ref();
         let Some(known) = examined.filter(|one| one.folder == *folder) else {
@@ -215,6 +246,7 @@ impl Open {
     async fn examine(&mut self, folder: &FolderName) -> Result<(u32, Option<u64>, u32), Refusal> {
         if !self.is_still_open(folder).await? {
             self.examined = None;
+            self.enable().await?;
             let mut total = 0;
             let mut validity = None;
             let mut highest_mod_seq = None;
@@ -377,6 +409,15 @@ impl Mailbox for Open {
         }
         page.letters = letters.into_values().rev().collect();
         Ok(page)
+    }
+
+    async fn changes(
+        &mut self,
+        folder: &FolderName,
+        since: Since,
+        detail: Detail,
+    ) -> Result<Difference, Refusal> {
+        self.difference(folder, since, detail).await
     }
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
@@ -566,7 +607,7 @@ mod tests {
         assert!(matches!(refusal.err(), Some(Refusal::Unavailable(_))));
     }
 
-    async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
+    pub(super) async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
         let (near, far) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let (read, mut write) = far.into_split();
@@ -574,9 +615,10 @@ mod tests {
             let mut lines = BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let (tag, command) = line.split_once(' ').unwrap();
-                let answer = match command.starts_with("LOGIN") {
-                    true => "TAG OK in\r\n".to_owned(),
-                    false => answer(command),
+                let answer = match command {
+                    "ENABLE QRESYNC" => "* ENABLED QRESYNC\r\nTAG OK done\r\n".to_owned(),
+                    _ if command.starts_with("LOGIN") => "TAG OK in\r\n".to_owned(),
+                    _ => answer(command),
                 };
                 let answer = answer.replace("TAG", tag);
                 if write.write_all(answer.as_bytes()).await.is_err() {
@@ -590,6 +632,7 @@ mod tests {
         let session = session.map_err(|(error, _)| error).unwrap();
         Open {
             session,
+            tells_vanished: None,
             examined: None,
             _place: place().await,
         }
@@ -597,7 +640,7 @@ mod tests {
 
     const EMPTY: &str = "ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)";
 
-    fn mailbox(uids: Vec<u32>) -> impl Fn(&str) -> String + Send + 'static {
+    pub(super) fn mailbox(uids: Vec<u32>) -> impl Fn(&str) -> String + Send + 'static {
         move |command| {
             if command.starts_with("EXAMINE") {
                 let count = uids.len();
@@ -622,7 +665,7 @@ mod tests {
         }
     }
 
-    fn inbox() -> FolderName {
+    pub(super) fn inbox() -> FolderName {
         FolderName::parse("INBOX").unwrap()
     }
 
@@ -701,8 +744,8 @@ mod tests {
                     "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n"
                 }
                 "NOOP" => {
-                    *kept.lock().unwrap() = vec![6, 7, 8, 9];
-                    "* 1 EXPUNGE\r\n* 4 EXISTS\r\n"
+                    *kept.lock().unwrap() = vec![7, 8, 9];
+                    "* 1 EXPUNGE\r\n* VANISHED 6\r\n* VANISHED (EARLIER) 1:4\r\n"
                 }
                 _ => return mailbox(kept.lock().unwrap().clone())(command),
             };
@@ -712,9 +755,9 @@ mod tests {
         let first = open.page(&inbox(), None, Detail::Whole).await.unwrap();
         assert_eq!((first.total, first.highest_mod_seq), (3, Some(77)));
         let second = open.page(&inbox(), None, Detail::Whole).await.unwrap();
-        assert_eq!((second.total, second.highest_mod_seq), (4, Some(90)));
+        assert_eq!((second.total, second.highest_mod_seq), (1, Some(90)));
         let uids: Vec<_> = second.letters.iter().map(|letter| letter.uid).collect();
-        assert_eq!(uids, [9, 8, 7, 6]);
+        assert_eq!(uids, [7]);
         let other = FolderName::parse("Sent").unwrap();
         open.page(&other, None, Detail::Whole).await.unwrap();
         open.page(&inbox(), None, Detail::Whole).await.unwrap();
@@ -855,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_without_an_end_is_not_read_forever() {
         let line = format!("* OK {}\r\n", "a".repeat(1000));
-        let flood = line.repeat(ANSWER_MAX / line.len() + 2) + "TAG OK done\r\n";
+        let flood = line.repeat(ANSWER_MAX / line.len() + 100) + "TAG OK done\r\n";
         assert!(flood.len() < LIST_MAX);
         let mut open = opened(move |_| flood.clone()).await;
         assert_eq!(open.folders().await, Ok(Vec::new()));

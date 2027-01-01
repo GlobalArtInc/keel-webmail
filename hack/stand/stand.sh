@@ -105,6 +105,16 @@ letters() {
   ask "$name" "m/$box/letters" "$reader" -G --data-urlencode "folder=$folder" ${before:+--data-urlencode "before=$before"}
 }
 
+changes() {
+  local name=$1 folder=$2 since=$3 shown=${4:-}
+  ask "$name" "m/$box/letters/changes" "$reader" -G --data-urlencode "folder=$folder" \
+    --data "uidValidity=$validity&since=$since${shown:+&from=${shown%:*}&to=${shown#*:}}"
+}
+
+deliver() {
+  printf 'From: Clara <clara@example.org>\r\nSubject: %s\r\n\r\nfresh\r\n' "$2" | doveadm save -u "$READER" -m "$1"
+}
+
 uids() {
   jq -r '.letters[].uid' "$WORK/$1.body"
 }
@@ -198,7 +208,7 @@ same "sign-out everywhere is done" "$(change all sign-out-everywhere "$one")" 20
 same "the second browser is signed out by it" "$(ask me me "$two") $(body me)" "401 $SIGNED_OUT"
 
 mailbox "$READER" "$RIGHT"
-doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Big
+doveadm mailbox create -u "$READER" Sent Drafts Junk Trash Archive Счета Empty Work.Plans 'R&D "x" \y' Hostile Crowd Novel Deep Damaged Live Big
 seed "" 1 120
 same "a reader signs in" "$(sign_in reader "$READER" "$RIGHT")" 200
 reader=$(jar reader)
@@ -307,6 +317,24 @@ same "a letter whose file cannot be read is shown among the others" \
   "200 50|41 Letter 41|40 |39 Letter 39"
 same "the page after it opens too" \
   "$(letters damaged_next Damaged "$(field damaged .next)") $(field damaged_next '.letters | length')" "200 10"
+
+seed .Live 1 10
+letters live Live >/dev/null
+validity=$(field live .uidValidity)
+since=$(field live .highestModSeq)
+NEWS='[(.changed[] | "\(.uid) \(.flags | sort | join(" "))"), "-", .vanished[], "+", (.added[] | "\(.uid) \(.subject)"), .total, .reload] | join("|")'
+same "a folder nothing happened in has no changes" \
+  "$(changes calm Live "$since" 1:10) $(field calm "$NEWS")" "200 -|+|10|false"
+doveadm flags add -u "$READER" '\Flagged' mailbox Live uid 3
+doveadm expunge -u "$READER" mailbox Live uid 5
+deliver Live "Letter 11"
+same "a flag, a letter that went and one that came are told" \
+  "$(changes live Live "$since" 1:10) $(field live "$NEWS")" "200 3 flagged seen|-|5|+|11 Letter 11|10|false"
+since=$(field live .highestModSeq)
+same "they are told once" "$(changes live Live "$since" 1:11) $(field live "$NEWS")" "200 -|+|10|false"
+seed .Live 100 160
+same "more than fifty new letters mean reading again" \
+  "$(changes live Live "$since" 1:11) $(field live "$NEWS")" "200 -|+|71|true"
 
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
