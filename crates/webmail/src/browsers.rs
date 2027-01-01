@@ -39,6 +39,10 @@ impl Browsers {
         self.store.add(&mark(browser, address), &record, MOST)
     }
 
+    pub(crate) fn forget_all(&self, address: &Address) -> io::Result<usize> {
+        self.store.remove_mailbox(address.digest())
+    }
+
     pub(crate) fn sweep(&self) -> io::Result<usize> {
         self.store.sweep((self.clock)())
     }

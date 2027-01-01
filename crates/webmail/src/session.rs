@@ -60,7 +60,7 @@ impl Key {
         Zeroizing::new(format!("{}.{}", *self.id.text(), *self.secret.text()))
     }
 
-    fn name(&self) -> Digest {
+    pub(crate) fn name(&self) -> Digest {
         Digest::of(self.id.bytes())
     }
 
@@ -74,6 +74,7 @@ impl Key {
 }
 
 pub(crate) struct Session {
+    pub(crate) name: Digest,
     pub(crate) address: Address,
     pub(crate) password: Secret,
 }
@@ -196,6 +197,7 @@ impl Sessions {
             }
         }
         Ok(Address::parse(&content.address).map(|address| Session {
+            name,
             address,
             password: content.password,
         }))

@@ -11,7 +11,7 @@ WORK=$(mktemp -d)
 PANEL=panel.example.org:1500
 RIGHT='correct horse battery'
 CHANGED='another staple'
-ODD='пароль "в" \ кавычках'
+ODD='naïve "café" \ straße'
 FAILED='{"code":"sign_in_failed"}'
 SIGNED_OUT='{"code":"signed_out"}'
 AWAY='{"code":"mail_unavailable"}'
@@ -59,7 +59,7 @@ ask() {
   local name=$1 path=$2 jar=$3 host=${HOST_NAME:-$PANEL}
   shift 3
   curl -s --max-time 30 --unix-socket "$SOCKET" -H 'X-Real-IP: 192.0.2.10' -H "Cookie: $jar" \
-    -D "$WORK/$name.headers" -o "$WORK/$name.body" -w '%{http_code}' \
+    -D "$WORK/$name.headers" -o "$WORK/$name.body" -w "%{http_code}%output{$WORK/$name.time}%{time_total}\n" \
     "$@" "http://$host/webmail/api/$path"
 }
 
@@ -99,6 +99,8 @@ socket: $SOCKET
 imap_socket: /run/keel-mail/imap.sock
 state_dir: $STATE
 base_path: /webmail
+limits:
+  recheck_seconds: 1
 log:
   level: debug
 YAML
@@ -126,13 +128,21 @@ same "a wrong password is refused" "$(sign_in wrong anna@example.org nope) $(bod
 same "a suspended mailbox is refused alike" "$(sign_in idle idle@example.org "$RIGHT") $(body idle)" "401 $FAILED"
 same "an unknown mailbox is refused alike" "$(sign_in none none@example.org "$RIGHT") $(body none)" "401 $FAILED"
 same "a login without a domain is refused on the panel" "$(sign_in short anna "$RIGHT") $(body short)" "401 $FAILED"
+sign_in t1 anna@example.org nope >/dev/null
+sign_in t2 none@example.org "$RIGHT" >/dev/null
+sign_in t3 idle@example.org "$RIGHT" >/dev/null
+sign_in t4 idle@example.org nope >/dev/null
+echo "     refused after: $(cat "$WORK"/t[1-4].time)"
+same "the time of a refusal does not tell the reason" \
+  "$(cat "$WORK"/t[1-4].time | awk 'NR == 1 { low = high = $1 } { low = $1 < low ? $1 : low; high = $1 > high ? $1 : high }
+    END { print (low >= 3 && high - low <= 0.3) ? "even" : "uneven" }')" even
 same "no session was left by them" "$(sessions)" 0
 
 same "the right password signs in" "$(sign_in one anna@example.org "$RIGHT") $(body one)" \
   '200 {"address":"anna@example.org"}'
 one=$(jar one)
-same "the cookie keeps to the path" \
-  "$(grep -ci '^set-cookie: __Secure-keel_mail=.*; Path=/webmail; Secure; HttpOnly; SameSite=Strict' "$WORK/one.headers")" 1
+same "the cookie keeps to the host" \
+  "$(grep -ci '^set-cookie: __Host-keel_mail=.*; Path=/; Secure; HttpOnly; SameSite=Strict' "$WORK/one.headers")" 1
 same "the session is known" "$(ask me me "$one")" 200
 same "a password with quotes and other letters signs in" "$(sign_in odd odd@example.org "$ODD")" 200
 same "on a name of its own the domain is added" \
@@ -173,7 +183,7 @@ same "only the session of the other mailbox is left" "$(sessions)" 1
 same "the state is closed to others" \
   "$(find "$STATE" -type d ! -perm 0700 -o -type f ! -perm 0600 | wc -l)" 0
 secret=$(jar odd | sed 's/.*keel_mail=[^.]*\.\([^;]*\).*/\1/')
-for hidden in "$RIGHT" "$CHANGED" кавычках "$secret"; do
+for hidden in "$RIGHT" "$CHANGED" naïve "$secret"; do
   same "nothing secret is in the journal or the state" \
     "$(grep -rFl -- "$hidden" "$JOURNAL" "$STATE" | wc -l)" 0
 done

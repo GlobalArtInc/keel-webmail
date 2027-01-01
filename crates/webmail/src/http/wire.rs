@@ -36,6 +36,7 @@ pub(crate) enum Code {
     SignInFailed,
     TooManyAttempts,
     MailUnavailable,
+    TooSlow,
     SignedOut,
     Internal,
 }
@@ -68,7 +69,7 @@ impl Failure {
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
             Code::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
-            Code::MailUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Code::MailUnavailable | Code::TooSlow => StatusCode::SERVICE_UNAVAILABLE,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

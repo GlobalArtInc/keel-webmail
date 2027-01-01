@@ -17,7 +17,9 @@ the start, and the message names it.
 | `base_path` | `/` | The path the client lives under, such as `/webmail`. |
 | `limits.failures_per_address` | `20` | Failed sign-ins in ten minutes from one address before it has to wait. |
 | `limits.failures_per_mailbox` | `10` | The same for one mailbox. |
-| `limits.mail_connections` | `60` | Connections to the mail server at one time. |
+| `limits.mail_connections` | `60` | Connections to the mail server at one time, at least 2. A quarter is for sign-ins, the rest for sessions. |
+| `limits.http_connections` | `512` | Connections to the socket at one time. Further ones wait. |
+| `limits.recheck_seconds` | `30` | How long a password that fitted is not asked about again. |
 | `log.level` | `info` | `error`, `warn`, `info` or `debug`. |
 | `log.format` | `json` | `json` or `text`, to standard error. |
 
@@ -32,6 +34,9 @@ itself and never pass on what the browser sent in their place:
 A request without exactly one of each is refused. Access to the socket is access to these headers, so
 only the group of the server in front may open it. With `base_path` the path is passed on unchanged.
 
+The headers of a request have 15 seconds to arrive. A connection that is kept open without a request
+is closed after the same time. The answer to a request begins within 30 seconds, or it is `too_slow`.
+
 ## API
 
 Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contracts).
@@ -40,17 +45,19 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 |---|---|---|
 | `POST sign-in` | `SignIn` | `200` with `Me`, and the cookies |
 | `POST sign-out` | none | `204` |
-| `POST sign-out-everywhere` | none | `204`; every session of the mailbox is over |
-| `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits |
+| `POST sign-out-everywhere` | none | `204`; asks the mail server about the password first, then every session of the mailbox is over and only this browser stays known |
+| `GET me` | none | `200` with `Me`; asks the mail server whether the password still fits, at most once in `recheck_seconds` |
 
 Every failure is a `Failure` with a `code`.
 
 - `sign_in_failed`: one answer to a wrong password, an unknown or suspended mailbox and a malformed
-  login alike.
+  login alike, and never sooner than 3 seconds after the attempt began.
 - `too_many_attempts`: comes with `retryAfter` in seconds.
 - `mail_unavailable`: the mail server did not answer, or answered with something other than a verdict
   on the password. It counts as no failed attempt and ends no session.
-- `signed_out`: there is no session, or there is no more.
+- `too_slow`: the request took longer than 30 seconds.
+- `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
+  brought exactly one and its session is dead.
 
 A request that changes something needs `Origin` equal to `https://<Host>` and the header
 `X-Keel-Mail: 1`.
@@ -66,8 +73,9 @@ from 32 random bytes that exist only in the cookie. A copy of the disk without t
 nothing, and neither does the cookie without the file. Open beside the sealed part are the SHA-256 of
 the address, to end all sessions of a mailbox, and the time the session is over.
 
-- The cookie is `__Host-keel_mail` on a name of its own. Under a `base_path` it is
-  `__Secure-keel_mail` with that `Path`, since `__Host-` demands `/`.
+- The cookie is `__Host-keel_mail` with `Path=/`, under a `base_path` too: a site on a neighbouring
+  name cannot plant a cookie with that prefix. Whoever serves the rest of the host receives it as well
+  and must neither read nor log it.
 - A session is over after 12 idle hours. With `remember` it is over after 30 idle days and lives no
   longer than 90 days.
 - When the mail server refuses the password of a session, every session of that mailbox ends. A wrong
@@ -83,13 +91,16 @@ take it back.
 
 A browser that has signed in to a mailbox before is known by the cookie `keel_mail_known` and counted
 by itself, so strangers who guess cannot shut the owner out. The server keeps a fingerprint of the
-cookie and the mailbox in `devices/` for 180 days.
+cookie and the mailbox in `devices/` for 180 days. Signing out everywhere forgets all of them but the
+browser that asked.
 
 ## Journal
 
-It never holds passwords, cookies or what was typed as a login that failed. The IMAP library writes
-every command, the password included, to the log at the level `trace`. That level is compiled out by
-the feature `max_level_debug` of the crate `log`, and a test holds it.
+It never holds passwords, cookies or what was typed as a login that failed.
+
+The IMAP library writes every command, the password included, to the crate `log` at the level `trace`,
+so the crate `keel-webmail` compiles that level out, which silences `trace` of everyone in the same
+program who writes through `log`, and does not build when it is on.
 
 ## Stand
 

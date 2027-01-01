@@ -1,27 +1,24 @@
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
-use std::future::IntoFuture;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::oneshot;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{MissedTickBehavior, interval};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::browsers::Browsers;
+use crate::checks::Checks;
 use crate::config::{Config, Level, Log, LogFormat};
 use crate::guard::Guard;
-use crate::http::{App, router};
+use crate::http::{App, listen, router};
 use crate::session::{Sessions, system_clock};
 use crate::socket;
 use crate::source::Imap;
 
 const SWEEP_EVERY: Duration = Duration::from_mins(10);
-const FINISH_WITHIN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -79,34 +76,29 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         source,
     })?;
     let guard = Guard::new(&config.limits);
-    let source = Imap::new(config.imap_socket, config.limits.mail_connections);
+    let source = Arc::new(Imap::new(
+        config.imap_socket,
+        config.limits.mail_connections,
+    ));
+    let fresh_for = Duration::from_secs(config.limits.recheck_seconds.get().into());
+    let checks = Checks::new(source.clone(), fresh_for);
     let app = App::new(
         config.base_path,
-        Box::new(source),
+        source,
+        checks,
         sessions.clone(),
         browsers.clone(),
         guard,
     );
     let sweeper = tokio::spawn(sweep(sessions, browsers));
-    let (stop, stopped) = oneshot::channel::<()>();
-    let serving = axum::serve(listener, router(app))
-        .with_graceful_shutdown(async move {
-            stopped.await.ok();
-        })
-        .into_future();
-    let mut serving = pin!(serving);
     tracing::info!(socket = %config.socket.display(), "listening");
-    let served = tokio::select! {
-        served = &mut serving => served,
-        () = either(&mut terminate, &mut interrupt) => {
-            drop(stop);
-            tracing::info!("stopping");
-            timeout(FINISH_WITHIN, serving).await.unwrap_or_else(|_| {
-                tracing::warn!("requests were still open at the end");
-                Ok(())
-            })
-        }
-    };
+    let served = listen(
+        listener,
+        router(app),
+        config.limits.http_connections,
+        either(&mut terminate, &mut interrupt),
+    );
+    let served = served.await;
     sweeper.abort();
     served.map_err(RunError::Serve)
 }

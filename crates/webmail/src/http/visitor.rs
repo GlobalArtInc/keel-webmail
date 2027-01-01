@@ -1,10 +1,12 @@
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::header::{AsHeaderName, CONTENT_SECURITY_POLICY, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tokio::time::timeout;
 
 use super::Shared;
 use super::wire::{Code, Failure};
@@ -12,6 +14,7 @@ use crate::address::Host;
 use crate::config::BasePath;
 
 const REAL_ADDRESS: &str = "x-real-ip";
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 const OWN_HEADER: &str = "x-keel-mail";
 const FIXED: [(&str, &str); 6] = [
     ("cache-control", "no-store"),
@@ -54,7 +57,9 @@ pub(crate) async fn admit(
         None => Failure::from(Code::BadRequest).into_response(),
         Some(visitor) if is_read || visitor.sent(request.headers()) => {
             request.extensions_mut().insert(visitor);
-            next.run(request).await
+            timeout(ANSWER_WITHIN, next.run(request))
+                .await
+                .unwrap_or_else(|_| Failure::from(Code::TooSlow).into_response())
         }
         Some(_) => Failure::from(Code::WrongOrigin).into_response(),
     };
@@ -63,10 +68,11 @@ pub(crate) async fn admit(
 }
 
 fn dress(headers: &mut HeaderMap, host: Option<&Host>, base: &BasePath) {
-    let own = host.map_or_else(
-        || "'none'".to_owned(),
-        |host| format!("{}{}/", host.origin(), base.prefix()),
-    );
+    let own = match host {
+        None => "'none'".to_owned(),
+        Some(host) if host.is_literal() => "'self'".to_owned(),
+        Some(host) => format!("{}{}/", host.origin(), base.prefix()),
+    };
     let policy = format!(
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
          font-src 'self'; connect-src {own}; form-action {own}; frame-src {own}; \

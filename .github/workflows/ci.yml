@@ -59,6 +59,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: The library builds for a release, where its compile-time checks hold too
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --release -p keel-webmail
+
       - name: The schemas of the contract are fresh
         if: ${{ !cancelled() }}
         run: |

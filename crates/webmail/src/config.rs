@@ -24,14 +24,18 @@ pub struct Limits {
     pub failures_per_address: NonZeroU32,
     pub failures_per_mailbox: NonZeroU32,
     pub mail_connections: NonZeroUsize,
+    pub http_connections: NonZeroUsize,
+    pub recheck_seconds: NonZeroU32,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            failures_per_address: NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN),
-            failures_per_mailbox: NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
-            mail_connections: NonZeroUsize::new(60).unwrap_or(NonZeroUsize::MIN),
+            failures_per_address: const { NonZeroU32::new(20).unwrap() },
+            failures_per_mailbox: const { NonZeroU32::new(10).unwrap() },
+            mail_connections: const { NonZeroUsize::new(60).unwrap() },
+            http_connections: const { NonZeroUsize::new(512).unwrap() },
+            recheck_seconds: const { NonZeroU32::new(30).unwrap() },
         }
     }
 }
@@ -72,10 +76,6 @@ impl BasePath {
 
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
-    }
-
-    pub fn cookie_path(&self) -> &str {
-        if self.is_root() { "/" } else { &self.0 }
     }
 }
 
@@ -153,6 +153,13 @@ impl Config {
                 });
             }
         }
+        if config.limits.mail_connections.get() < 2 {
+            return Err(ConfigError::Invalid {
+                path: path.to_owned(),
+                key: "limits.mail_connections",
+                reason: "sign-ins and sessions need at least one connection each",
+            });
+        }
         Ok(config)
     }
 }
@@ -176,6 +183,8 @@ mod tests {
         assert_eq!(config.limits.failures_per_address.get(), 20);
         assert_eq!(config.limits.failures_per_mailbox.get(), 10);
         assert_eq!(config.limits.mail_connections.get(), 60);
+        assert_eq!(config.limits.http_connections.get(), 512);
+        assert_eq!(config.limits.recheck_seconds.get(), 30);
         assert_eq!(config.log, Log::default());
     }
 
@@ -188,6 +197,10 @@ mod tests {
             ),
             (
                 "limits:\n  mail_connections: 0\n",
+                "limits.mail_connections",
+            ),
+            (
+                "limits:\n  mail_connections: 1\n",
                 "limits.mail_connections",
             ),
             ("log:\n  level: loud\n", "log.level"),
@@ -206,9 +219,9 @@ mod tests {
 
     #[test]
     fn a_base_path_is_the_root_or_a_plain_path() {
-        for (text, prefix, cookie) in [("/", "", "/"), ("/webmail", "/webmail", "/webmail")] {
+        for (text, prefix) in [("/", ""), ("/webmail", "/webmail"), ("/a/b", "/a/b")] {
             let base = BasePath::try_from(text.to_owned()).unwrap();
-            assert_eq!((base.prefix(), base.cookie_path()), (prefix, cookie));
+            assert_eq!(base.prefix(), prefix);
         }
         for text in [
             "",

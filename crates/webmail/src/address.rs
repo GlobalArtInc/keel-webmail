@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::Ipv6Addr;
 
 use crate::secret::Digest;
 
@@ -17,12 +18,15 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let (name, port) = match text.split_once(':') {
-            Some((name, port)) => (name, port_of(port)?),
-            None => (text, HTTPS),
+        let text = text.to_ascii_lowercase();
+        let (name, port) = match text.rfind(':') {
+            Some(at) if !text.ends_with(']') => (&text[..at], port_of(&text[at + 1..])?),
+            _ => (text.as_str(), HTTPS),
         };
-        let name = name.to_ascii_lowercase();
-        is_domain(&name).then_some(Self { name, port })
+        (is_domain(name) || is_literal(name)).then(|| Self {
+            name: name.to_owned(),
+            port,
+        })
     }
 
     pub(crate) fn origin(&self) -> String {
@@ -30,6 +34,10 @@ impl Host {
             HTTPS => format!("https://{}", self.name),
             port => format!("https://{}:{port}", self.name),
         }
+    }
+
+    pub(crate) fn is_literal(&self) -> bool {
+        is_literal(&self.name)
     }
 
     fn mail_domain(&self) -> Option<&str> {
@@ -77,6 +85,12 @@ impl fmt::Display for Address {
 fn port_of(text: &str) -> Option<u16> {
     let is_number = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     is_number.then(|| text.parse().ok()).flatten()
+}
+
+fn is_literal(name: &str) -> bool {
+    name.strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+        .is_some_and(|name| name.parse::<Ipv6Addr>().is_ok())
 }
 
 fn is_domain(name: &str) -> bool {
@@ -148,6 +162,8 @@ mod tests {
             ("Panel.example.org:1500", "https://panel.example.org:1500"),
             ("panel.example.org:443", "https://panel.example.org"),
             ("192.0.2.7", "https://192.0.2.7"),
+            ("[2001:DB8::1]:1500", "https://[2001:db8::1]:1500"),
+            ("[2001:db8::1]", "https://[2001:db8::1]"),
         ] {
             assert_eq!(Host::parse(text).unwrap().origin(), origin);
         }
@@ -159,7 +175,11 @@ mod tests {
             "a.org:+1",
             "a.org:99999",
             "a.org/x",
-            "[::1]:1",
+            "::1",
+            "[::1",
+            "[::1]x",
+            "[fe80::1%eth0]:1",
+            "[192.0.2.7]:1",
         ] {
             assert!(Host::parse(text).is_none(), "{text}");
         }

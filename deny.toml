@@ -5,17 +5,8 @@ ignore = [
 ]
 
 [licenses]
-allow = [
-    "0BSD",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "BSD-1-Clause",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "ISC",
-    "MIT",
-    "MIT-0",
-    "Unicode-3.0",
-    "Unlicense",
-    "Zlib",
+unused-allowed-license = "deny"
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
+exceptions = [
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
 ]

@@ -11,17 +11,19 @@ use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use super::{Mailbox, Refusal, Source};
+use super::{Mailbox, Purpose, Refusal, Source};
 use crate::address::Address;
 use crate::secret::Secret;
 
-const SIGN_IN_WITHIN: Duration = Duration::from_secs(20);
+const PLACE_WITHIN: Duration = Duration::from_secs(5);
+const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
 const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
-const CODE_MARK: &str = "info: Some(\"[";
+const SIGN_IN_SHARE: usize = 4;
 
 pub(crate) struct Imap {
     socket: PathBuf,
-    places: Arc<Semaphore>,
+    sign_ins: Arc<Semaphore>,
+    sessions: Arc<Semaphore>,
 }
 
 struct Open {
@@ -31,27 +33,41 @@ struct Open {
 
 impl Imap {
     pub(crate) fn new(socket: PathBuf, most: NonZeroUsize) -> Self {
+        let sign_ins = (most.get() / SIGN_IN_SHARE).max(1);
+        let sessions = (most.get() - sign_ins).max(1);
         Self {
             socket,
-            places: Arc::new(Semaphore::new(most.get())),
+            sign_ins: Arc::new(Semaphore::new(sign_ins)),
+            sessions: Arc::new(Semaphore::new(sessions)),
         }
     }
 
-    async fn connect(&self, address: &Address, password: &Secret) -> Result<Open, Refusal> {
-        let place = self
-            .places
-            .clone()
-            .acquire_owned()
+    async fn place(&self, purpose: Purpose) -> Result<OwnedSemaphorePermit, Refusal> {
+        let places = match purpose {
+            Purpose::SignIn => &self.sign_ins,
+            Purpose::Session => &self.sessions,
+        };
+        timeout(PLACE_WITHIN, places.clone().acquire_owned())
             .await
-            .map_err(|_| unavailable("the connections are closed"))?;
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| Refusal::unavailable("no connection came free in time"))
+    }
+
+    async fn connect(
+        &self,
+        address: &Address,
+        password: &Secret,
+        place: OwnedSemaphorePermit,
+    ) -> Result<Open, Refusal> {
         let stream = UnixStream::connect(&self.socket)
             .await
-            .map_err(|error| unavailable(format!("no connection: {}", error.kind())))?;
+            .map_err(|error| Refusal::unavailable(format!("no connection: {}", error.kind())))?;
         let mut client = Client::new(stream);
         let greeting = client
             .read_response()
             .await
-            .map_err(|error| unavailable(format!("no greeting: {}", error.kind())))?;
+            .map_err(|error| Refusal::unavailable(format!("no greeting: {}", error.kind())))?;
         let is_ready = greeting.is_some_and(|greeting| {
             matches!(
                 greeting.parsed(),
@@ -62,7 +78,7 @@ impl Imap {
             )
         });
         if !is_ready {
-            return Err(unavailable("the greeting is not OK"));
+            return Err(Refusal::unavailable("the greeting is not OK"));
         }
         match client.login(address.as_str(), password.reveal()).await {
             Ok(session) => Ok(Open {
@@ -80,11 +96,13 @@ impl Source for Imap {
         &self,
         address: &Address,
         password: &Secret,
+        purpose: Purpose,
     ) -> Result<Box<dyn Mailbox>, Refusal> {
-        match timeout(SIGN_IN_WITHIN, self.connect(address, password)).await {
+        let place = self.place(purpose).await?;
+        match timeout(SIGN_IN_WITHIN, self.connect(address, password, place)).await {
             Ok(Ok(open)) => Ok(Box::new(open)),
             Ok(Err(refusal)) => Err(refusal),
-            Err(_) => Err(unavailable("no answer in time")),
+            Err(_) => Err(Refusal::unavailable("no answer in time")),
         }
     }
 }
@@ -99,30 +117,33 @@ impl Mailbox for Open {
     }
 }
 
-fn unavailable(reason: impl Into<String>) -> Refusal {
-    Refusal::Unavailable(reason.into())
-}
-
 fn refusal(error: &Error) -> Refusal {
     match error {
-        Error::No(text) => match code(text) {
-            None
-            | Some("AUTHENTICATIONFAILED" | "AUTHORIZATIONFAILED" | "EXPIRED" | "CONTACTADMIN") => {
-                Refusal::Denied
-            }
-            Some(code) => unavailable(format!("the sign-in was answered with {code}")),
-        },
-        Error::Bad(_) => unavailable("the sign-in was not understood"),
-        Error::Io(error) => unavailable(format!("the connection broke: {}", error.kind())),
-        Error::ConnectionLost => unavailable("the connection was closed"),
-        _ => unavailable("the sign-in was not answered in IMAP"),
+        Error::No(text) => verdict(text),
+        Error::Bad(_) => Refusal::unavailable("the sign-in was not understood"),
+        Error::Io(error) => Refusal::unavailable(format!("the connection broke: {}", error.kind())),
+        Error::ConnectionLost => Refusal::unavailable("the connection was closed"),
+        _ => Refusal::unavailable("the sign-in was not answered in IMAP"),
     }
 }
 
-fn code(text: &str) -> Option<&str> {
-    let (_, rest) = text.split_once(CODE_MARK)?;
-    let end = rest.find(|mark: char| !mark.is_ascii_alphanumeric() && mark != '-')?;
-    Some(&rest[..end])
+fn verdict(text: &str) -> Refusal {
+    if text.starts_with("code: Some(Alert), info: ") {
+        return Refusal::Denied;
+    }
+    let Some(words) = text.strip_prefix("code: None, info: Some(\"") else {
+        return Refusal::unavailable("the sign-in was refused in an unknown form");
+    };
+    let Some(rest) = words.strip_prefix('[') else {
+        return Refusal::Denied;
+    };
+    let end = rest.find(|mark: char| !mark.is_ascii_alphanumeric() && mark != '-');
+    match &rest[..end.unwrap_or(0)] {
+        "AUTHENTICATIONFAILED" | "AUTHORIZATIONFAILED" | "EXPIRED" | "CONTACTADMIN" => {
+            Refusal::Denied
+        }
+        code => Refusal::unavailable(format!("the sign-in was answered with [{code}]")),
+    }
 }
 
 #[cfg(test)]
@@ -153,7 +174,8 @@ mod tests {
         let imap = Imap::new(socket, NonZeroUsize::MIN);
         let address = Address::parse("anna@example.org").unwrap();
         let password = Secret::new("a \"b\" \\c".to_owned());
-        let outcome = imap.connect(&address, &password).await.map(drop);
+        let place = imap.place(Purpose::SignIn).await.unwrap();
+        let outcome = imap.connect(&address, &password, place).await.map(drop);
         (outcome, server.await.unwrap())
     }
 
@@ -171,6 +193,8 @@ mod tests {
             ("TAG NO [CONTACTADMIN] Login disabled.", true),
             ("TAG NO [ALERT] Refused by a rule.", true),
             ("TAG NO Login failed.", true),
+            ("TAG NO [SOMETHING-NEW] Login failed.", false),
+            ("TAG NO [PARSE] Login failed.", false),
             ("TAG NO [UNAVAILABLE] Temporary failure.", false),
             ("TAG NO [LIMIT] Too many connections.", false),
             ("TAG BAD Error in IMAP command.", false),
@@ -197,12 +221,24 @@ mod tests {
     async fn no_socket_means_the_mail_server_is_away() {
         let imap = Imap::new(PathBuf::from("/nonexistent/imap.sock"), NonZeroUsize::MIN);
         let address = Address::parse("anna@example.org").unwrap();
-        let refusal = imap.sign_in(&address, &Secret::new("x".to_owned())).await;
+        let password = Secret::new("x".to_owned());
+        let refusal = imap.sign_in(&address, &password, Purpose::SignIn).await;
         assert!(matches!(refusal.err(), Some(Refusal::Unavailable(_))));
     }
 
-    #[test]
-    fn the_imap_library_cannot_log_what_it_sends() {
-        assert!(log::STATIC_MAX_LEVEL < log::LevelFilter::Trace);
+    #[tokio::test(start_paused = true)]
+    async fn sign_ins_cannot_take_the_places_of_sessions() {
+        let most = NonZeroUsize::new(8).unwrap();
+        let imap = Imap::new(PathBuf::from("/nonexistent/imap.sock"), most);
+        let first = imap.place(Purpose::SignIn).await.unwrap();
+        let _second = imap.place(Purpose::SignIn).await.unwrap();
+        assert!(imap.place(Purpose::SignIn).await.is_err());
+        let mut sessions = Vec::new();
+        for _ in 0..6 {
+            sessions.push(imap.place(Purpose::Session).await.unwrap());
+        }
+        assert!(imap.place(Purpose::Session).await.is_err());
+        drop(first);
+        assert!(imap.place(Purpose::SignIn).await.is_ok());
     }
 }
