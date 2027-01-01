@@ -71,6 +71,7 @@ export class FakeMail {
 
   private readonly boxes = new Map<string, Box>();
   private modSeq = 1;
+  private gate: Promise<void> | null = null;
   private server: Server | null = null;
   origin = '';
 
@@ -117,6 +118,12 @@ export class FakeMail {
 
   poll(): void {
     this.emit({ box: BOX, poll: true });
+  }
+
+  holdActs(): () => void {
+    let release: () => void = () => undefined;
+    this.gate = new Promise((done) => (release = done));
+    return () => release();
   }
 
   acts(): Act[] {
@@ -221,6 +228,7 @@ export class FakeMail {
     } else if (path === `m/${BOX}/letters/changes`) {
       this.changes(response, query);
     } else if (path === `m/${BOX}/letters/act`) {
+      await this.gate;
       this.act(response, body);
     } else if (path === `m/${BOX}/letter/body`) {
       this.body(response, query);

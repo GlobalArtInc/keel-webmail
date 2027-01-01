@@ -63,7 +63,7 @@ export class MailboxStore {
   private openings = 0;
   private polling = false;
   private stopped = false;
-  private readonly leaving = new Set<number>();
+  private readonly leaving = new Map<string, Set<number>>();
   private readonly foldersSync = new Coalesced(() => this.readFolders());
   private readonly lettersSync = new Coalesced(() => this.readChanges());
   private readonly stream = new MailStream((signal) => this.api.events(signal), {
@@ -153,7 +153,7 @@ export class MailboxStore {
       if (generation === this.generation && held?.next === listing.next) {
         const longer = appended(held, page);
         if (longer) {
-          this.listing.set(without(longer, this.leaving));
+          this.listing.set(without(longer, this.leavingFrom(held.folder)));
         } else {
           await this.load(held.folder);
         }
@@ -211,19 +211,20 @@ export class MailboxStore {
       return;
     }
     this.closeLetter();
-    this.leaving.add(letter.uid);
-    this.listing.set(without(listing, this.leaving));
+    const leaving = this.leavingFrom(listing.folder);
+    leaving.add(letter.uid);
+    this.listing.set(without(listing, leaving));
     if (!has(letter, 'seen')) {
       this.countUnread(listing.folder, -1);
     }
     await this.act(listing, letter, action, () => {
-      this.leaving.delete(letter.uid);
+      leaving.delete(letter.uid);
       const held = this.listing();
       if (held) {
         this.listing.set(restored(held, letter));
       }
     });
-    this.leaving.delete(letter.uid);
+    leaving.delete(letter.uid);
   }
 
   private async act(
@@ -232,7 +233,6 @@ export class MailboxStore {
     action: Deed,
     undo: () => void,
   ): Promise<void> {
-    const generation = this.generation;
     try {
       await this.api.act(this.me.box, {
         folder: listing.folder,
@@ -245,7 +245,8 @@ export class MailboxStore {
       if (code === 'signed_out') {
         return;
       }
-      if (generation === this.generation) {
+      const held = this.listing();
+      if (held?.folder === listing.folder && held.uidValidity === listing.uidValidity) {
         undo();
         if (code === 'folder_changed') {
           await this.load(listing.folder);
@@ -272,7 +273,7 @@ export class MailboxStore {
       if (generation !== this.generation) {
         return;
       }
-      this.listing.set(without(listingOf(folder, page), this.leaving));
+      this.listing.set(without(listingOf(folder, page), this.leavingFrom(folder)));
       this.status.set('ready');
       this.forgetGoneLetter();
       if (openings !== this.openings) {
@@ -330,7 +331,7 @@ export class MailboxStore {
         await this.load(held.folder);
         return;
       }
-      this.listing.set(without(now, this.leaving));
+      this.listing.set(without(now, this.leavingFrom(held.folder)));
       this.forgetGoneLetter();
       if (now.letters.length === 0 && now.next) {
         void this.more();
@@ -342,6 +343,12 @@ export class MailboxStore {
         await this.load(listing.folder);
       }
     }
+  }
+
+  private leavingFrom(folder: string): Set<number> {
+    const uids = this.leaving.get(folder) ?? new Set<number>();
+    this.leaving.set(folder, uids);
+    return uids;
   }
 
   private forgetGoneLetter(): void {

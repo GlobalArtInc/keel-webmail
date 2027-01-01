@@ -196,6 +196,36 @@ test('brings a letter back when it could not be deleted', async ({ page, mail })
   await expect(row(page, GLAZE)).toBeVisible();
 });
 
+test('keeps a letter on its way out to its own folder, and brings it back', async ({
+  page,
+  mail,
+}) => {
+  mail.fill('Archive', [
+    letter({
+      uid: 7,
+      name: 'Riverside Library',
+      address: 'desk@library.example.net',
+      subject: 'An old order',
+      start: 'The small hall is yours.',
+      at: '2026-12-01T10:00:00Z',
+    }),
+  ]);
+  await enter(page, mail);
+  mail.refuseAct = { code: 'mail_unavailable' };
+  const release = mail.holdActs();
+  await openLetter(page, GLAZE);
+  await act(page, 'delete');
+
+  await chooseFolder(page, 'Archive');
+  await expect(row(page, 'An old order')).toBeVisible();
+  await chooseFolder(page, 'INBOX');
+  await expect(row(page, THURSDAY)).toBeVisible();
+  await expect(row(page, GLAZE)).toHaveCount(0);
+
+  release();
+  await expect(row(page, GLAZE)).toBeVisible();
+});
+
 test('shows the list or the letter on a narrow screen, and back returns', async ({
   page,
   mail,
