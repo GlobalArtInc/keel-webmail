@@ -52,8 +52,18 @@ ul {
   border-radius: 10px;
 }
 
-.row + .row {
-  box-shadow: 0 -1px 0 var(--phx-ground-deep);
+.row + .row:not(.open)::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 12px;
+  left: 29px;
+  height: 1px;
+  background: var(--phx-ground-deep);
+}
+
+.row.open + .row::before {
+  display: none;
 }
 
 .row.open {

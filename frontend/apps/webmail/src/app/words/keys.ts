@@ -23,7 +23,6 @@ export const WORD_KEYS = [
   'webmail.account.sign_out',
   'webmail.account.sign_out_failed',
   'webmail.folders.title',
-  'webmail.folders.all',
   'webmail.folders.failed',
   'webmail.folder.inbox',
   'webmail.folder.drafts',
