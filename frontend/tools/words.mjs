@@ -3,7 +3,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const LANGUAGES = ['en', 'ru'];
 const ROOT = new URL('../', import.meta.url);
-const PAUSES = [2000, 5000];
+const PAUSES = [2000, 5000, 15_000, 30_000];
 
 export function flatten(messages, prefix = '') {
   const keys = {};
@@ -43,7 +43,7 @@ async function ask(url) {
       if (failure !== undefined) {
         throw error;
       }
-      failure = error.message;
+      failure = error.cause?.code ? `${error.message}: ${error.cause.code}` : error.message;
     }
     if (attempt === PAUSES.length) {
       throw new Error(`GET ${url} failed: ${failure}`);
