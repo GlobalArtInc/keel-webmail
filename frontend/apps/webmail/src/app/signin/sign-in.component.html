@@ -1,0 +1,66 @@
+<main class="login">
+  <div class="card-column">
+    <header class="top">
+      <img class="mark" src="mark.svg" alt="" width="30" height="38" />
+      <h1>{{ 'webmail.title' | word }}</h1>
+      @if (domain(); as domain) {
+        <p class="domain">{{ domain }}</p>
+      }
+    </header>
+    <form class="card" (ngSubmit)="submit()" novalidate>
+      @if (problem(); as problem) {
+        <phx-banner
+          status="danger"
+          role="alert"
+          data-testid="sign-in-problem"
+          [attr.data-code]="problem.code"
+        >
+          {{ problem.key | word: problem.params }}
+        </phx-banner>
+      } @else if (session.ended()) {
+        <phx-banner status="info" role="status" data-testid="session-ended">
+          {{ 'webmail.signin.ended' | word }}
+        </phx-banner>
+      }
+      <phx-input
+        #address
+        name="login"
+        width="full"
+        inputmode="email"
+        autocomplete="username"
+        data-testid="login"
+        [label]="'webmail.signin.address' | word"
+        [ngModel]="login()"
+        (ngModelChange)="login.set($event)"
+      />
+      <phx-password
+        #secret
+        name="password"
+        width="full"
+        autocomplete="current-password"
+        data-testid="password"
+        [label]="'webmail.signin.password' | word"
+        [invalid]="problem()?.code === 'sign_in_failed'"
+        [ngModel]="password()"
+        (ngModelChange)="password.set($event)"
+      />
+      <phx-checkbox
+        data-testid="remember"
+        [label]="'webmail.signin.remember' | word"
+        [checked]="remember()"
+        (checkedChange)="remember.set($event)"
+      />
+      <button phxButton="primary" type="submit" rounded data-testid="submit" [loading]="busy()">
+        {{ 'webmail.signin.submit' | word }}
+      </button>
+    </form>
+    <p class="help">
+      {{ 'webmail.signin.forgot' | word }}<br />
+      @if (domain(); as domain) {
+        {{ 'webmail.signin.forgot_help' | word: { domain: domain } }}
+      } @else {
+        {{ 'webmail.signin.forgot_help_any' | word }}
+      }
+    </p>
+  </div>
+</main>

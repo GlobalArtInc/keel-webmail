@@ -1,0 +1,58 @@
+html,
+body,
+mail-root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--phx-ground);
+  color: var(--phx-ink);
+  font: var(--phx-text-14);
+}
+
+mail-root {
+  display: block;
+  height: 100dvh;
+  overflow: auto;
+}
+
+.mail-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.mail-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-initials {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--phx-accent-soft);
+  color: var(--phx-accent-text);
+  font-weight: 600;
+}
+
+.mail-star[aria-pressed='true'] svg {
+  color: var(--phx-warning);
+  fill: var(--phx-warning);
+}
+
+@media (max-width: 640px) {
+  phx-layout.reading > phx-topbar {
+    display: none;
+  }
+}
