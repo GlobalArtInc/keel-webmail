@@ -308,11 +308,11 @@ impl Watches {
             Ok(Ok(mut open)) => {
                 known.is_complete = true;
                 self.resume(mailbox, number);
-                let news = open.news(&mut |folder, standing| {
+                let mut heard = |folder, standing| {
                     self.tell(mailbox, number, &folder);
                     known.standings.insert(folder, standing);
-                });
-                return match timeout_at(due, news).await {
+                };
+                return match timeout_at(due, open.news(&mut heard)).await {
                     Err(_) => End::Due,
                     Ok(refusal) => End::Broken {
                         was_on: true,
@@ -390,7 +390,7 @@ impl Watches {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use tokio::time::advance;
 

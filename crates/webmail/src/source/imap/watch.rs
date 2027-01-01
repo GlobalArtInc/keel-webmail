@@ -4,7 +4,7 @@ use async_imap::imap_proto::{MailboxDatum, Response, Status, StatusAttribute};
 
 use super::meter::ANSWER_MAX;
 use super::quote::{named, plain};
-use super::{Open, Reply, refusal};
+use super::{Open, Reply, arrived, refusal};
 use crate::source::{FolderName, Refusal, Tell};
 
 const NOTIFY: &str = "NOTIFY SET STATUS (personal (MessageNew MessageExpunge FlagChange))";
@@ -47,7 +47,7 @@ impl Open {
         let open = self.examined.as_ref().map(|one| one.folder.clone());
         loop {
             self.session.get_mut().refill(ANSWER_MAX);
-            let answer = self.answer().await?;
+            let answer = arrived(self.session.read_response().await)?;
             match answer.parsed() {
                 Response::Done { .. } => {
                     return Err(Refusal::unavailable("the mail server stopped waiting"));

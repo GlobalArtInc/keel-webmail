@@ -17,7 +17,6 @@ use async_imap::imap_proto::{
     AttributeValue, Capability, MailboxDatum, Outcome, Response, ResponseCode, Status,
     StatusAttribute,
 };
-use async_imap::types::ResponseData;
 use async_imap::{Client, Session};
 use async_trait::async_trait;
 use tokio::net::UnixStream;
@@ -187,7 +186,7 @@ impl Open {
             .await
             .map_err(|error| refusal(&error))?;
         loop {
-            let answer = self.answer().await?;
+            let answer = arrived(self.session.read_response().await)?;
             match answer.parsed() {
                 Response::Done {
                     tag: own,
@@ -206,13 +205,6 @@ impl Open {
                 }
             }
         }
-    }
-
-    async fn answer(&mut self) -> Result<ResponseData, Refusal> {
-        let answer = self.session.read_response().await;
-        answer
-            .map_err(|error| broken(&error))?
-            .ok_or_else(|| Refusal::unavailable("the connection was closed"))
     }
 
     async fn enable(&mut self) -> Result<(), Refusal> {
@@ -512,6 +504,12 @@ fn reply(status: &Status, outcome: &Outcome<'_>) -> Reply {
         },
         _ => Reply::Bad,
     }
+}
+
+fn arrived<T>(answer: io::Result<Option<T>>) -> Result<T, Refusal> {
+    answer
+        .map_err(|error| broken(&error))?
+        .ok_or_else(|| Refusal::unavailable("the connection was closed"))
 }
 
 fn broken(error: &io::Error) -> Refusal {
