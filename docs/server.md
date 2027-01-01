@@ -142,8 +142,8 @@ invisible ones out of `address` too. `to` names 20 people at most. `start` is up
 first 1024 bytes of the text, and of HTML only the words. All of them are words of a stranger: text,
 never markup.
 
-An answer of the mail server over 512 KiB, or 2 MiB for the list of folders, and one that is not
-understood break the connection. A page is then read once more by parts whose length is bounded in
+An answer of the mail server over 512 KiB, or 2 MiB for the list of folders and for the news of the
+open one, and one that is not understood break the connection. A page is then read once more by parts whose length is bounded in
 advance: of `From`, `To` and `Subject` only the first 8 KiB of each. The same happens when the mail
 server could not read one of the letters. On that page `start` is empty and `hasAttachments` is `false`, a cut field is
 shown as far as it goes, and an address that the cut may have shortened is left out. A letter without

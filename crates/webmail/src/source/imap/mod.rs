@@ -176,7 +176,7 @@ impl Open {
         let asked = Instant::now();
         let verb = command.split(' ').next();
         let most = match verb {
-            Some("LIST" | "NOTIFY") => LIST_MAX,
+            Some("LIST" | "NOOP" | "NOTIFY" | "STATUS") => LIST_MAX,
             _ => ANSWER_MAX,
         };
         self.session.get_mut().refill(most);
@@ -939,8 +939,11 @@ mod tests {
         let flood = line.repeat(ANSWER_MAX / line.len() + 100) + "TAG OK done\r\n";
         assert!(flood.len() < LIST_MAX);
         let mut open = opened(move |_| flood.clone()).await;
-        assert_eq!(open.folders().await, Ok(Vec::new()));
-        assert_eq!(open.answers().await, Err(Refusal::Unreadable));
+        for command in [LIST, "STATUS INBOX (MESSAGES)", "NOOP"] {
+            assert_eq!(open.ask(command, |_, _| {}).await, Ok(()));
+        }
+        let outcome = open.ask("UNSELECT", |_, _| {}).await;
+        assert_eq!(outcome, Err(Refusal::Unreadable));
     }
 
     #[tokio::test]
