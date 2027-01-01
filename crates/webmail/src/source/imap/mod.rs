@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout};
 use self::letter::{letter, uid};
 use self::listing::Listing;
 use self::meter::Metered;
-use self::quote::{named, plain};
+use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
     Cursor, Detail, Folder, FolderName, Letter, Mailbox, PAGE, Page, Place, Refusal, Source,
@@ -114,9 +114,7 @@ impl Examined {
         match response {
             Response::MailboxData(MailboxDatum::Exists(count)) => self.total = *count,
             Response::Expunge(_) => self.total = self.total.saturating_sub(1),
-            Response::MailboxData(MailboxDatum::Status { mailbox, status })
-                if named(mailbox).as_ref() == Some(&self.folder) =>
-            {
+            Response::MailboxData(MailboxDatum::Status { status, .. }) => {
                 for attribute in status {
                     if let StatusAttribute::HighestModSeq(number) = attribute {
                         self.highest_mod_seq = Some(*number);
@@ -167,16 +165,28 @@ impl Open {
         }
     }
 
+    async fn is_still_open(&mut self, folder: &FolderName) -> Result<bool, Refusal> {
+        let examined = self.examined.as_ref();
+        let Some(known) = examined.filter(|one| one.folder == *folder) else {
+            return Ok(false);
+        };
+        let known = known.uid_validity;
+        let mut is_same = false;
+        let status = format!("STATUS {} (UIDVALIDITY HIGHESTMODSEQ)", quoted(folder));
+        let outcome = self.ask(&status, |_, response| {
+            if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response {
+                is_same = status.contains(&StatusAttribute::UidValidity(known));
+            }
+        });
+        match outcome.await {
+            Ok(()) if is_same => self.ask("NOOP", |_, _| {}).await.map(|()| true),
+            Ok(()) | Err(Refusal::NoFolder) => Ok(false),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
     async fn examine(&mut self, folder: &FolderName) -> Result<(u32, Option<u64>, u32), Refusal> {
-        let is_open = self
-            .examined
-            .as_ref()
-            .is_some_and(|one| one.folder == *folder);
-        if is_open {
-            let status = format!("STATUS {} (HIGHESTMODSEQ)", quoted(folder));
-            self.ask(&status, |_, _| {}).await?;
-            self.ask("NOOP", |_, _| {}).await?;
-        } else {
+        if !self.is_still_open(folder).await? {
             self.examined = None;
             let mut total = 0;
             let mut validity = None;
@@ -525,6 +535,9 @@ mod tests {
                      * OK [HIGHESTMODSEQ 77] highest\r\nTAG OK [READ-ONLY] done\r\n"
                 );
             }
+            if !command.starts_with("FETCH") {
+                return "TAG OK done\r\n".to_owned();
+            }
             let (range, items) = command["FETCH ".len()..].split_once(' ').unwrap();
             let (low, high) = range.split_once(':').unwrap_or((range, range));
             let mut answer = String::new();
@@ -613,7 +626,9 @@ mod tests {
         let mut open = opened(move |command| {
             log.lock().unwrap().push(command.to_owned());
             let news = match command {
-                "STATUS \"INBOX\" (HIGHESTMODSEQ)" => "* STATUS INBOX (HIGHESTMODSEQ 90)\r\n",
+                "STATUS \"INBOX\" (UIDVALIDITY HIGHESTMODSEQ)" => {
+                    "* STATUS INBOX (UIDVALIDITY 9 HIGHESTMODSEQ 90)\r\n"
+                }
                 "NOOP" => {
                     *kept.lock().unwrap() = vec![6, 7, 8, 9];
                     "* 1 EXPUNGE\r\n* 4 EXISTS\r\n"

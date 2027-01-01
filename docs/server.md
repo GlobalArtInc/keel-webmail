@@ -108,7 +108,7 @@ has no counts. A name is up to 1000 bytes of UTF-8 without NUL, CR and LF.
 A page of letters goes from the newest to the oldest. `next` is passed back as `before` to get the page
 after it, and is `null` on the last one. It names a letter, not a position, so letters that arrive or
 go in between neither repeat nor hide another one. `highestModSeq` is a string, since it may not fit
-the numbers of a browser.
+the numbers of a browser. It is never ahead of the letters beside it.
 
 `subject`, `name` and `address` are text of up to 1000 characters, decoded from RFC 2047; what cannot
 be decoded is shown as U+FFFD. `to` names 20 people at most. `start` is up to 200 characters of the
@@ -120,6 +120,11 @@ is then read once more without the structure of its letters: `start` is empty an
 `false` on that page, but one hostile letter does not hide the others.
 
 ## Connections
+
+A connection keeps the folder it read last open, so the next page of it costs a few milliseconds even
+among 100 000 letters. Opening a folder anew is slower in a Maildir: to read the first text Dovecot
+looks through the whole directory, which took 0.5 to 1 second for 100 000 letters in CI. The same
+happens once after the directory changed.
 
 A session has up to two connections to the mail server, and they are used again. One is closed after a
 minute of rest, when its session is signed out, when every session of the mailbox ends, and when the

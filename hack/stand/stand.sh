@@ -244,6 +244,15 @@ doveadm mailbox create -u "$READER" Счета
 same "a folder made anew is told apart" "$(letters changed Счета "$former") $(body changed)" \
   '409 {"code":"folder_changed"}'
 
+letters renamed Счета >/dev/null
+former=$(field renamed .uidValidity)
+sleep 1.1
+doveadm mailbox rename -u "$READER" Счета Old
+doveadm mailbox create -u "$READER" Счета
+printf 'Subject: fresh\r\n\r\nfresh\r\n' | doveadm save -u "$READER" -m Счета
+same "a folder renamed while it is open gives way to the new one" \
+  "$(letters renamed Счета) $(field renamed ".letters[0].subject, .uidValidity != $former" | paste -sd' ')" "200 fresh true"
+
 perl -e '
   my ($home) = @ARGV;
   sub letter {
@@ -271,38 +280,16 @@ echo "     it took: $(cat "$WORK/hostile.time")"
 seed .Big 1 100000
 echo "     100000 letters: $(letters cold Big) after $(cat "$WORK/cold.time")"
 validity=$(field cold .uidValidity)
+sleep 3
 letters warm Big "$validity.50000" >/dev/null
+echo "     the first page after a pause: $(cat "$WORK/warm.time")"
 same "the last page of 100000 letters" "$(letters end Big) $(in_time end)" "200 in time"
 same "a page in the middle of them" \
   "$(letters middle Big "$validity.50000") $(in_time middle) $(uids middle | head -n 1)" "200 in time 49999"
-for pause in 0 3 0 3; do
-  sleep "$pause"
-  lines=$(wc -l <"$JOURNAL")
-  letters end Big >/dev/null
-  echo "     measured: $(cat "$WORK/end.time") $(tail -n "+$((lines + 1))" "$JOURNAL" | jq -r '.fields | select(.verb) | "\(.verb)=\(.milliseconds)"' | paste -sd' ')"
-done
-lines=$(wc -l <"$JOURNAL")
-letters small Deep >/dev/null
-echo "     small: $(cat "$WORK/small.time") $(tail -n "+$((lines + 1))" "$JOURNAL" | jq -r '.fields | select(.verb) | "\(.verb)=\(.milliseconds)"' | paste -sd' ')"
 echo "     they took: $(cat "$WORK/end.time") and $(cat "$WORK/middle.time")"
 ask folders "m/$box/folders" "$reader" >/dev/null
 echo "     the folders beside it: $(cat "$WORK/folders.time")"
 
-last='UID FETCH 99951:100000 (UID BODY.PEEK[1]<0.1024>)'
-probe() { perl /stand/probe.pl "$@"; }
-probe plain 'EXAMINE Big' "$last" 'STATUS Big (HIGHESTMODSEQ)' NOOP "$last"
-probe plain 'EXAMINE Big' "$last" 'LIST "" "*" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))'
-probe list 'LIST "" "*" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))'
-probe condstore 'EXAMINE Big (CONDSTORE)' "$last"
-echo 'maildir_very_dirty_syncs = yes' >/etc/dovecot/conf.d/99-diag.conf
-doveadm reload; sleep 2
-probe dirty 'EXAMINE Big' "$last" 'EXAMINE Big' "$last"
-probe dirty 'EXAMINE Big' "$last"
-probe dirty 'SELECT Big' "$last"
-probe dirty 'EXAMINE Big' "$last"
-probe dirty 'LIST "" "*" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))'
-rm /etc/dovecot/conf.d/99-diag.conf
-doveadm reload; sleep 2
 same "one connection is kept between requests" "$(connections)" 1
 doveadm kick "$READER" >/dev/null || true
 same "a connection the mail server closed is replaced" "$(letters kicked INBOX)" 200
