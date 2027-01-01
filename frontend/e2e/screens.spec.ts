@@ -5,6 +5,19 @@ import { enter, openLetter, test } from './fixtures';
 
 const GLAZE = 'Glaze samples for the hotel order';
 
+async function smallest(page: Page): Promise<number> {
+  return page.evaluate(() =>
+    Math.min(
+      ...[...document.querySelectorAll('body *')]
+        .filter((element) =>
+          [...element.childNodes].some((node) => node.nodeType === 3 && node.textContent?.trim()),
+        )
+        .filter((element) => element.checkVisibility())
+        .map((element) => parseFloat(getComputedStyle(element).fontSize)),
+    ),
+  );
+}
+
 async function picture(page: Page, info: TestInfo, name: string): Promise<void> {
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({
@@ -33,6 +46,7 @@ for (const scheme of ['dark', 'light'] as const) {
       await enter(page, mail);
       await picture(page, info, `list-${scheme}`);
       await openLetter(page, GLAZE);
+      expect(await smallest(page)).toBeGreaterThanOrEqual(14);
       await expect(
         page.frameLocator('[data-testid="letter-body"]').getByText('Hi Anna,'),
       ).toBeVisible();
