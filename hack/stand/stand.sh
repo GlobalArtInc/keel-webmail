@@ -428,7 +428,7 @@ same "pictures of the internet are told about" "$(field pictures .hasRemotePictu
   printf 'Content-Type: text/html\n\n<math><annotation-xml encoding="text/html"><section>'
   perl -e 'print map { "<font a$_>" } 1 .. 150'
   printf '</section>'
-  perl -e 'print "<nav>x</nav>\n" x 19_000'
+  perl -e 'print "<nav>x</nav>" x 19_000, "\n"'
 } | letter_of unfolding
 mailbox other@example.org "$RIGHT"
 doveadm save -u other@example.org -m INBOX <"$WORK/unfolding.eml"
