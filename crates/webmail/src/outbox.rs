@@ -4,26 +4,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::address::Address;
 use crate::http::wire::{Code, Failure, SentState};
-use crate::letter::{Composed, Draft, Thread};
+use crate::letter::{Attached, Composed, Draft, Thread};
 use crate::secret::Digest;
 use crate::sent::{Journal, Stage};
 use crate::session::{Clock, Session};
-use crate::shares::Shares;
+use crate::shares::{Places, Readers, Shares};
 use crate::store::closed_dir;
 use crate::submit::{Envelope, Failed, submit};
+use crate::uploads::Kept;
 
 const AT_ONCE: usize = 4;
 const AT_ONCE_PER_MAILBOX: usize = 1;
 const MOST: usize = 32;
-const READ_AT_ONCE: usize = 16;
-const READ_AT_ONCE_PER_SESSION: usize = 2;
-const READ_TURN_WITHIN: Duration = Duration::from_secs(5);
 const MOST_PER_MAILBOX: usize = 8;
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -47,8 +45,7 @@ pub(crate) struct Outbox {
     journal: Journal,
     places: Arc<Semaphore>,
     own: Shares,
-    reading: Arc<Semaphore>,
-    own_reading: Shares,
+    pub(crate) readers: Readers,
     gate: tokio::sync::Mutex<()>,
     running: Mutex<HashMap<Digest, Running>>,
     quiet: Notify,
@@ -64,7 +61,7 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
-    pub(crate) async fn begin(&self) -> Option<[OwnedSemaphorePermit; 2]> {
+    pub(crate) async fn begin(&self) -> Option<Places> {
         let own = self.outbox.own.take(self.mailbox).await?;
         let place = self.outbox.places.clone().acquire_owned().await.ok()?;
         Some([own, place])
@@ -136,8 +133,7 @@ impl Outbox {
             journal: Journal::open(state.join("sent"), clock)?,
             places: Arc::new(Semaphore::new(AT_ONCE)),
             own: Shares::new(AT_ONCE_PER_MAILBOX),
-            reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
-            own_reading: Shares::new(READ_AT_ONCE_PER_SESSION),
+            readers: Readers::new(),
             gate: tokio::sync::Mutex::default(),
             running: Mutex::default(),
             quiet: Notify::new(),
@@ -147,19 +143,6 @@ impl Outbox {
 
     pub(crate) fn can_send(&self) -> bool {
         self.socket.is_some()
-    }
-
-    pub(crate) async fn place_to_read(&self, session: Digest) -> Option<[OwnedSemaphorePermit; 2]> {
-        let places = async {
-            let own = self.own_reading.take(session).await?;
-            let place = self.reading.clone().acquire_owned().await.ok()?;
-            Some([own, place])
-        };
-        let places = timeout(READ_TURN_WITHIN, places).await.ok().flatten();
-        if places.is_none() {
-            tracing::warn!("too many letters are read from browsers at once");
-        }
-        places
     }
 
     pub(crate) async fn enter(
@@ -213,11 +196,21 @@ impl Outbox {
         from: &Address,
         draft: &Arc<Draft>,
         thread: Thread,
+        files: Vec<Attached>,
     ) -> Result<Composed, Failure> {
         let (outbox, from, draft) = (self.clone(), from.clone(), draft.clone());
-        let written =
-            spawn_blocking(move || Composed::write(&outbox.letters, &from, &draft, &thread));
-        Ok(written.await.map_err(io::Error::other).flatten()?)
+        let written = spawn_blocking(move || {
+            Composed::write(&outbox.letters, &from, &draft, &thread, &files)
+        });
+        let written = written.await.map_err(io::Error::other).flatten();
+        written.map_err(Failure::of_files)
+    }
+
+    pub(crate) async fn file(self: &Arc<Self>) -> Result<Kept, Failure> {
+        let outbox = self.clone();
+        let file = spawn_blocking(move || tempfile::tempfile_in(&outbox.letters));
+        let file = file.await.map_err(io::Error::other).flatten();
+        file.map(Kept::from).map_err(Failure::of_files)
     }
 
     pub(crate) async fn settled(&self) {

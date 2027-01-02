@@ -7,6 +7,7 @@ mod opening;
 mod reading;
 mod sending;
 mod showing;
+mod uploading;
 mod visitor;
 pub(crate) mod wire;
 
@@ -38,6 +39,7 @@ use crate::page::{Files, built_in};
 use crate::secret::Secret;
 use crate::session::{Session, Sessions};
 use crate::source::Refusal;
+use crate::uploads::Uploads;
 use crate::watches::Watches;
 use fetching::Downloads;
 pub(crate) use listen::listen;
@@ -46,6 +48,7 @@ use wire::{Code, Failure, Me, SignIn};
 
 const BODY_MAX: usize = 16 * 1024;
 const SEND_MAX: usize = 512 * 1024;
+const PIECE_MAX: usize = 512 * 1024;
 const PASSWORD_MAX: usize = 1024;
 const FAILS_AFTER: Duration = Duration::from_secs(3);
 
@@ -60,6 +63,7 @@ pub(crate) struct App {
     guard: Arc<Guard>,
     watches: Arc<Watches>,
     outbox: Arc<Outbox>,
+    uploads: Arc<Uploads>,
     turns: Turns,
     downloads: Downloads,
     files: Files,
@@ -84,6 +88,7 @@ impl App {
             sessions,
             browsers,
             guard,
+            uploads: watches.uploads(),
             watches,
             outbox,
             downloads: Downloads::new(),
@@ -168,11 +173,14 @@ pub(crate) fn router(app: App) -> Router {
             "/api/m/{box}/send",
             post(sending::send).layer(DefaultBodyLimit::max(SEND_MAX)),
         )
-        .route("/api/m/{box}/uploads", post(sending::new_upload))
-        .route("/api/m/{box}/uploads/{upload}", post(sending::upload_piece))
+        .route("/api/m/{box}/uploads", post(uploading::begin))
+        .route(
+            "/api/m/{box}/uploads/{upload}",
+            post(uploading::add).layer(DefaultBodyLimit::max(PIECE_MAX)),
+        )
         .route(
             "/api/m/{box}/uploads/{upload}/remove",
-            post(sending::remove_upload),
+            post(uploading::remove),
         )
         .method_not_allowed_fallback(wrong_method);
     let whole = if shared.base.is_root() {

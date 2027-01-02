@@ -19,8 +19,10 @@ READER=reader@example.org
 WRITER=writer@example.org
 FRIEND=friend@example.org
 HIDDEN=hidden@example.org
+PIECE=524288
 PID=
 LISTENER=
+RELAY=
 broken=0
 
 same() {
@@ -195,8 +197,13 @@ postbox() {
     echo "$address $address" >>/etc/postfix/senders
   done
   postfix start 2>/dev/null
-  socat UNIX-LISTEN:/run/keel-mail/submit.sock,user=keel-webmail,mode=0600,fork \
+  relay
+}
+
+relay() {
+  socat UNIX-LISTEN:/run/keel-mail/submit.sock,unlink-early,user=keel-webmail,mode=0600,fork \
     UNIX-CONNECT:/var/spool/postfix/private/keel-webmail 2>/dev/null &
+  RELAY=$!
 }
 
 to_send() {
@@ -213,6 +220,88 @@ to_send() {
 send() {
   local name=$1 letter=$2
   change "$name" "m/$own/send" "$writer" -H 'Content-Type: application/json' --data "$letter"
+}
+
+settled() {
+  local name=$1 letter=$2 state=sending
+  for _ in $(seq 10); do
+    send "$name" "$letter" >"$WORK/$name.status"
+    state=$(field "$name" '.state // .code')
+    [ "$state" = sending ] || break
+  done
+  echo "$state"
+}
+
+declare_file() {
+  local name=$1 file=$2 kind=$3 size=$4
+  change "$name" "m/$own/uploads" "$writer" -H 'Content-Type: application/json' --data "$(
+    jq -cn --arg name "$file" --arg type "$kind" --argjson size "$size" '$ARGS.named'
+  )"
+}
+
+piece() {
+  local name=$1 number=$2 from=$3 bytes=$4
+  shift 4
+  change "$name" "m/$own/uploads/$number?from=$from" "$writer" \
+    -H 'Content-Type: application/octet-stream' --data-binary "@$bytes" "$@"
+}
+
+upload() {
+  local file=$1 path=$2 kind=$3 size received=0 number
+  size=$(stat -c %s "$path")
+  declare_file upload "$file" "$kind" "$size" >/dev/null
+  number=$(field upload .upload)
+  while [ "$received" -lt "$size" ]; do
+    dd if="$path" of="$WORK/piece" bs="$PIECE" skip=$((received / PIECE)) count=1 status=none
+    piece upload "$number" "$received" "$WORK/piece" >/dev/null
+    received=$(field upload .received)
+  done
+  echo "$number"
+}
+
+with_files() {
+  jq -cn '{ uploads: $ARGS.positional }' --args "$@"
+}
+
+passed_on() {
+  local from=$1
+  shift
+  jq -cn --argjson page "$(body "$from")" '{ answers: {
+    kind: "forward", folder: "INBOX", uidValidity: $page.uidValidity, uid: $page.letters[0].uid, parts: $ARGS.positional
+  } }' --args "$@"
+}
+
+same_file() {
+  local page=$1 part=$2 path=$3
+  ask file "m/$box/letter/part?folder=INBOX&uidValidity=$(field "$page" .uidValidity)&uid=$(field "$page" '.letters[0].uid')&part=$part" \
+    "$reader" >/dev/null
+  cmp "$WORK/file.body" "$path" && echo whole
+}
+
+peak() {
+  awk '/VmHWM/ { print $2 }' "/proc/$PID/status"
+}
+
+lose_letters() {
+  cat >"$WORK/lose.sh" <<'LOSE'
+printf '220 ready\r\n'
+is_letter=
+while IFS= read -r line; do
+  case "$is_letter$line" in
+    EHLO*) printf '250 AUTH PLAIN\r\n' ;;
+    DATA*) is_letter=1 && printf '354 go on\r\n' ;;
+    $'1.\r') exit ;;
+    1*) ;;
+    *) printf '250 ok\r\n' ;;
+  esac
+done
+LOSE
+  kill "$RELAY"
+  wait "$RELAY" || true
+  socat UNIX-LISTEN:/run/keel-mail/submit.sock,unlink-early,user=keel-webmail,mode=0600,fork \
+    "EXEC:bash $WORK/lose.sh" 2>/dev/null &
+  RELAY=$!
+  while [ ! -S /run/keel-mail/submit.sock ]; do sleep 0.1; done
 }
 
 arrived() {
@@ -783,6 +872,107 @@ same "the same letter goes when it is back" \
   "$(send back "$letter") $(body back) $(arrived "$FRIEND" 2)" '200 {"state":"sent"} 2'
 
 stop
+start
+head -c 35000000 /dev/urandom >"$WORK/whole"
+printf 'a,b\r\n1,2\r\n' >"$WORK/small"
+since=$SECONDS
+whole=$(upload "Смета за год.bin" "$WORK/whole" application/octet-stream)
+small=$(upload ../small.csv "$WORK/small" text/csv)
+echo "     the files were taken in: $((SECONDS - since)) s, VmHWM $(peak) kB"
+letter=$(to_send "$FRIEND" "$(with_files "$small")")
+same "a letter goes with a small file" "$(settled file "$letter") $(arrived "$FRIEND" 3)" "sent 3"
+letter=$(to_send "$FRIEND" "$(with_files "$whole")")
+since=$SECONDS
+same "a letter goes with a file of 35000000 bytes" "$(settled whole "$letter")" sent
+echo "     it took: $((SECONDS - since)) s, VmHWM $(peak) kB"
+same "it arrives" "$(arrived "$FRIEND" 4)" 4
+letters came INBOX >/dev/null
+original="folder=INBOX&uidValidity=$(field came .uidValidity)&uid=$(field came '.letters[0].uid')"
+same "its file has its name and type" \
+  "$(ask big_letter "m/$box/letter?$original" "$reader") $(field big_letter '.attachments[0] | "\(.part) \(.name) \(.type)"')" \
+  "200 2 Смета за год.bin application/octet-stream"
+same "the file is the same byte for byte" "$(same_file came 2 "$WORK/whole")" whole
+same "its copy holds the file too" \
+  "$(find "/var/vmail/$WRITER/Maildir/.Sent" -type f -size +45000k | wc -l)" 1
+
+since=$SECONDS
+letter=$(to_send "$WRITER" "$(passed_on came 2)")
+former_writer=$writer
+former_own=$own
+writer=$reader
+own=$box
+same "the friend passes the file on" "$(settled passed "$letter") $(arrived "$WRITER" 2)" "sent 2"
+echo "     it took: $((SECONDS - since)) s, VmHWM $(peak) kB"
+same "a file that is not in the letter is told" \
+  "$(send gone "$(to_send "$WRITER" "$(passed_on came 9)")") $(body gone)" '409 {"code":"original_gone"}'
+reader=$former_writer
+box=$former_own
+letters passed_on INBOX >/dev/null
+same "the file that was passed on is the same" "$(same_file passed_on 2 "$WORK/whole")" whole
+reader=$writer
+box=$own
+writer=$former_writer
+own=$former_own
+same "the letter that was passed on is marked" \
+  "$(doveadm search -u "$FRIEND" mailbox INBOX keyword "\$Forwarded" | wc -l)" 1
+echo "     after all of it: VmHWM $(peak) kB"
+same "the process keeps neither files nor letters in memory" \
+  "$([ "$(peak)" -le 98304 ] && echo small || echo "large: $(peak)")" small
+
+head -c 1000000 "$WORK/whole" >"$WORK/part"
+declare_file cut cut.bin application/octet-stream 1000000 >/dev/null
+number=$(field cut .upload)
+head -c "$PIECE" "$WORK/part" >"$WORK/first"
+tail -c +$((PIECE + 1)) "$WORK/part" >"$WORK/rest"
+piece broken "$number" 0 "$WORK/first" --limit-rate 100k --max-time 1 >/dev/null || true
+: >"$WORK/none"
+same "a piece that broke off is not counted" "$(piece cut "$number" 0 "$WORK/none") $(field cut .received)" "200 0"
+same "the file goes on from there" \
+  "$(piece cut "$number" 0 "$WORK/first") $(field cut .received) $(piece cut "$number" "$PIECE" "$WORK/rest") $(field cut .received)" \
+  "200 $PIECE 200 1000000"
+letter=$(to_send "$FRIEND" "$(with_files "$number")")
+same "it arrives whole" \
+  "$(settled cut "$letter") $(arrived "$FRIEND" 5) $(letters came INBOX) $(same_file came 2 "$WORK/part")" "sent 5 200 whole"
+
+same "a file over the limit is refused" \
+  "$(declare_file large a.bin a/b 35000001) $(body large)" '413 {"code":"letter_too_large"}'
+whole=$(upload whole.bin "$WORK/whole" application/octet-stream)
+printf x >"$WORK/one"
+one_more=$(upload one.bin "$WORK/one" application/octet-stream)
+same "and so is one byte more in two files" \
+  "$(settled large "$(to_send "$FRIEND" "$(with_files "$whole" "$one_more")")")" letter_too_large
+mapfile -t many < <(for _ in $(seq 21); do to_send "$FRIEND" | jq -r .number; done)
+same "a letter has twenty files at most" \
+  "$(settled many "$(to_send "$FRIEND" "$(with_files "${many[@]}")")")" letter_too_large
+same "a mailbox has only so much room" \
+  "$(declare_file more a.bin a/b 35000000) $(body more)" '507 {"code":"no_room"}'
+
+letter=$(to_send "$FRIEND" "$(with_files "$one_more")")
+same "a letter with a file is sent" "$(settled one "$letter") $(arrived "$FRIEND" 6)" "sent 6"
+lose_letters
+small=$(upload small.csv "$WORK/small" text/csv)
+lost=$(to_send "$FRIEND" "$(with_files "$small")")
+same "a letter whose answer is lost is in doubt" "$(settled lost "$lost")" unknown
+kill "$RELAY"
+wait "$RELAY" || true
+relay
+same "the writer signs out and in again" \
+  "$(change out sign-out "$writer") $(sign_in writer "$WRITER" "$RIGHT")" "204 200"
+writer=$(jar writer)
+own=$(field writer .box)
+same "both are known without their files" \
+  "$(settled one "$letter") $(settled lost "$lost") $(sleep 2; arrived "$FRIEND" 6)" "sent unknown 6"
+same "a letter not known asks for its files" \
+  "$(send gone "$(to_send "$FRIEND" "$(with_files "$small")")") $(body gone)" '410 {"code":"upload_gone"}'
+same "the room of the former session is free" \
+  "$(declare_file first a.bin a/b 35000000) $(declare_file second a.bin a/b 35000000)" "200 200"
+
+stop
+mount -t tmpfs -o "size=100m,uid=$(id -u keel-webmail),gid=$(id -g keel-webmail)" tmpfs "$STATE/uploads"
+start
+same "a disk without room takes no file" "$(declare_file full a.bin a/b 1) $(body full)" '507 {"code":"no_room"}'
+stop
+umount "$STATE/uploads"
 sed '/^smtp_socket:/d' "$CONFIG" >/etc/keel-webmail-reading.yaml
 CONFIG=/etc/keel-webmail-reading.yaml start
 same "without a socket for letters the client only reads" \
@@ -791,8 +981,8 @@ same "without a socket for letters the client only reads" \
 stop
 start
 same "the writers sign out" "$(change out sign-out "$writer") $(change out sign-out "$reader")" "204 204"
-same "no letter is left on the disk" "$(find "$STATE/letters" -type f | wc -l)" 0
-for hidden in "$HIDDEN" nobody@ кириллице "вторая строка"; do
+same "no letter and no file is left on the disk" "$(find "$STATE/letters" "$STATE/uploads" -type f | wc -l)" 0
+for hidden in "$HIDDEN" nobody@ кириллице "вторая строка" Смета small.csv; do
   same "nothing of the letters that were sent is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done
 

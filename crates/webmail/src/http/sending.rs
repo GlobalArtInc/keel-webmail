@@ -1,37 +1,33 @@
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use super::acting::carried_out;
+use super::opening::{opened, piece};
 use super::reading::{Number, entered};
-use super::wire::{Code, Failure, NewUpload, Send, Sent, SentState};
-use super::{App, Shared, refused};
+use super::wire::{Code, Failure, Send, Sent, SentState};
+use super::{Shared, refused};
 use crate::connections::Ticket;
-use crate::letter::{AnswerKind, Composed, Draft, Thread, hidden};
+use crate::letter::{
+    AnswerKind, Attached, Composed, Draft, FILES_BYTES_MAX, Thread, file_type, hidden,
+};
 use crate::outbox::{Entered, Outcome, Turn};
 use crate::sent::Stage;
 use crate::session::Session;
-use crate::source::{Action, Mark, Order, Refusal};
+use crate::source::{Action, Mark, Order, PIECE, Part, Refusal, Which};
 use crate::submit::Failed;
+use crate::unpack::Unpacker;
 
 const COPY_WITHIN: Duration = Duration::from_mins(1);
 const MARK_WITHIN: Duration = Duration::from_secs(10);
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Piece {
-    #[expect(dead_code, reason = "files are not taken yet")]
-    from: u32,
-}
-
-pub(super) type Numbers = Result<Path<(String, String)>, PathRejection>;
+const ORIGINAL_WITHIN: Duration = Duration::from_secs(30);
 
 pub(super) async fn send(
     State(app): State<Shared>,
@@ -47,7 +43,7 @@ pub(super) async fn send(
 
 async fn accepted(app: &Shared, number: Number, headers: &HeaderMap, request: Request) -> Outcome {
     let (session, ticket) = entered(app, number, headers).await?;
-    let reading = app.outbox.place_to_read(session.name).await;
+    let reading = app.outbox.readers.take(session.name).await;
     let reading = reading.ok_or(Code::TryLater)?;
     let draft = match Json::<Send>::from_request(request, app).await {
         Ok(Json(send)) => send.draft()?,
@@ -94,17 +90,24 @@ struct Sending {
 
 impl Sending {
     async fn carry(&self, turn: &Turn) -> Outcome {
+        let uploads = &self.app.uploads;
+        let (session, chosen) = (&self.session.name, &self.draft.uploads);
+        let own = uploads.whole(session, chosen).await?;
+        let size = own.iter().map(|file| file.size).sum();
+        let left = FILES_BYTES_MAX.checked_sub(size);
+        let left = left.ok_or(Code::LetterTooLarge)?;
         let _places = turn.begin().await.ok_or(Code::Internal)?;
-        if self.draft.has_files {
-            return Err(Code::UploadGone.into());
-        }
+        let mut files = self.forwarded(left).await?;
+        files.extend(own);
         let thread = self.thread().await?;
         let address = &self.session.address;
-        let letter = self.app.outbox.compose(address, &self.draft, thread);
+        let outbox = &self.app.outbox;
+        let letter = outbox.compose(address, &self.draft, thread, files);
         let letter = letter.await?;
         if let Err(failed) = turn.submit(&self.session, &self.draft, &letter).await {
             return self.explained(failed).await;
         }
+        uploads.remove(session, chosen);
         let (recipients, size) = (self.draft.recipients().len(), letter.length());
         tracing::info!(mailbox = %address, recipients, size, "a letter was sent");
         let state = match timeout(COPY_WITHIN, self.keep(&letter)).await {
@@ -123,6 +126,80 @@ impl Sending {
         };
         self.mark_original().await;
         Ok(state)
+    }
+
+    async fn forwarded(&self, mut left: u64) -> Result<Vec<Attached>, Failure> {
+        let mut files = Vec::new();
+        let Some((AnswerKind::Forward, which)) = &self.draft.answers else {
+            return Ok(files);
+        };
+        if self.draft.parts.is_empty() {
+            return Ok(files);
+        }
+        let original = self
+            .of_original(opened(&self.app, &self.session, self.ticket, which))
+            .await?;
+        for path in &self.draft.parts {
+            let part = original.0.parts.iter().find(|part| part.path == *path);
+            let part = part.ok_or(Code::OriginalGone)?;
+            files.push(self.file(which, part, &mut left).await?);
+        }
+        Ok(files)
+    }
+
+    async fn file(&self, which: &Which, part: &Part, left: &mut u64) -> Result<Attached, Failure> {
+        let kept = Arc::new(self.app.outbox.file().await?);
+        let mut unpacker = Unpacker::new(part.encoding);
+        let mut size = 0;
+        let mut from = 0u32;
+        loop {
+            let ticket = self.ticket().await?;
+            let read = piece(&self.app, &self.session, ticket, which, &part.path, from);
+            let read = self.of_original(read).await?;
+            let is_last = read.len() < PIECE;
+            let length = u32::try_from(read.len()).ok();
+            let next = length.and_then(|length| from.checked_add(length));
+            from = next.ok_or(Code::LetterTooLarge)?;
+            let mut bytes = unpacker.take(read);
+            if is_last {
+                unpacker.finish(&mut bytes);
+            }
+            let length = bytes.len() as u64;
+            *left = left.checked_sub(length).ok_or(Code::LetterTooLarge)?;
+            let (file, at) = (kept.clone(), size);
+            let written = spawn_blocking(move || file.write(&bytes, at)).await;
+            let written = written.map_err(io::Error::other).flatten();
+            written.map_err(Failure::of_files)?;
+            size += length;
+            if is_last {
+                return Ok(Attached {
+                    name: part.name.clone(),
+                    kind: file_type(&part.kind),
+                    size,
+                    kept,
+                });
+            }
+        }
+    }
+
+    async fn ticket(&self) -> Result<Ticket, Failure> {
+        let fresh = self.app.connections.ticket();
+        let name = self.session.name;
+        let lasts = self.app.stored(move |sessions, _| sessions.lasts(&name));
+        Ok(if lasts.await? { fresh } else { self.ticket })
+    }
+
+    async fn of_original<T>(
+        &self,
+        read: impl Future<Output = Result<T, Refusal>>,
+    ) -> Result<T, Failure> {
+        let late = |_| Err(Refusal::unavailable("a letter was not read in time"));
+        match timeout(ORIGINAL_WITHIN, read).await.unwrap_or_else(late) {
+            Err(Refusal::NoFolder | Refusal::FolderChanged | Refusal::NoLetter) => {
+                Err(Code::OriginalGone.into())
+            }
+            outcome => self.app.judged(&self.session.address, outcome).await,
+        }
     }
 
     async fn thread(&self) -> Result<Thread, Failure> {
@@ -216,41 +293,5 @@ impl Sending {
             Ok(Ok(())) => {}
             other => tracing::debug!(?other, "the letter that was answered is not marked"),
         }
-    }
-}
-
-pub(super) async fn new_upload(
-    State(app): State<Shared>,
-    number: Number,
-    headers: HeaderMap,
-    body: Result<Json<NewUpload>, JsonRejection>,
-) -> Response {
-    refused(taken(&app, number, &headers, body.is_ok()).await, &headers)
-}
-
-pub(super) async fn upload_piece(
-    State(app): State<Shared>,
-    numbers: Numbers,
-    piece: Result<Query<Piece>, QueryRejection>,
-    headers: HeaderMap,
-) -> Response {
-    let number = numbers.map(|Path((number, _))| Path(number));
-    refused(taken(&app, number, &headers, piece.is_ok()).await, &headers)
-}
-
-pub(super) async fn remove_upload(
-    State(app): State<Shared>,
-    numbers: Numbers,
-    headers: HeaderMap,
-) -> Response {
-    let number = numbers.map(|Path((number, _))| Path(number));
-    refused(taken(&app, number, &headers, true).await, &headers)
-}
-
-async fn taken(app: &App, number: Number, headers: &HeaderMap, is_read: bool) -> Failure {
-    match entered(app, number, headers).await {
-        Err(failure) => failure,
-        Ok(_) if is_read => Code::NoSending.into(),
-        Ok(_) => Code::BadRequest.into(),
     }
 }
