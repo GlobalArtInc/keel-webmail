@@ -46,10 +46,10 @@
     },
     "uploads": {
       "type": "array",
+      "default": [],
       "items": {
         "type": "string"
       },
-      "default": [],
       "maxItems": 20
     }
   },
@@ -79,10 +79,10 @@
         },
         "parts": {
           "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           },
-          "default": [],
           "maxItems": 20
         },
         "uid": {

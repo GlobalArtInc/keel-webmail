@@ -8,6 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use mail_parser::Encoding;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -17,12 +18,16 @@ use tower::ServiceExt;
 use super::*;
 use crate::body::Cleaner;
 use crate::config::Limits;
+use crate::letter::Composed;
+use crate::letter::testing::whole;
+use crate::secret::Token;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
     Action, Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Mark,
     Order, PIECE, Page, Part, Person, Place, Role, Since, Source, Tell, TextPart, Which,
 };
+use crate::submit::testing::{Smtp, usual};
 
 const START: u64 = 1_800_000_000;
 
@@ -36,6 +41,8 @@ struct Server {
     asked: AtomicUsize,
     open: AtomicUsize,
     orders: Mutex<Vec<Order>>,
+    is_full: Mutex<bool>,
+    copies: Mutex<Vec<String>>,
     bell: Notify,
 }
 
@@ -249,6 +256,31 @@ impl Mailbox for Opened {
         Ok(())
     }
 
+    async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal> {
+        self.still()?;
+        match which.uid {
+            7 => Ok(b"Message-ID: <7@example.org>\r\n\r\n".to_vec()),
+            _ => Err(Refusal::NoLetter),
+        }
+    }
+
+    async fn keep(
+        &mut self,
+        hidden: &[u8],
+        letter: &Composed,
+        is_begun: &mut bool,
+    ) -> Result<(), Refusal> {
+        self.still()?;
+        if *self.server.is_full.lock().unwrap() {
+            return Err(Refusal::unavailable("full"));
+        }
+        *is_begun = true;
+        let hidden = String::from_utf8(hidden.to_vec()).unwrap();
+        let copy = format!("{hidden}{}", whole(letter).await);
+        self.server.copies.lock().unwrap().push(copy);
+        Ok(())
+    }
+
     async fn watch(&mut self, _: Tell<'_>) -> Result<(), Refusal> {
         Ok(())
     }
@@ -309,9 +341,10 @@ fn page(name: &str) -> Option<Cow<'static, [u8]>> {
 }
 
 struct Site {
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     time: Arc<AtomicU64>,
     server: Arc<Server>,
+    outbox: Arc<Outbox>,
     router: Router,
     base: &'static str,
     host: &'static str,
@@ -349,11 +382,21 @@ impl Answer {
 impl Site {
     fn new(base: &'static str, host: &'static str) -> Self {
         let home = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::default());
+        server.set("anna@example.org", &RIGHT);
+        Self::built(base, host, home, server, None)
+    }
+
+    fn built(
+        base: &'static str,
+        host: &'static str,
+        home: tempfile::TempDir,
+        server: Arc<Server>,
+        smtp: Option<&Smtp>,
+    ) -> Self {
         let time = Arc::new(AtomicU64::new(START));
         let shown = time.clone();
         let clock: Clock = Arc::new(move || shown.load(Ordering::SeqCst));
-        let server = Arc::new(Server::default());
-        server.set("anna@example.org", &RIGHT);
         let source = Arc::new(Door(server.clone()));
         let most = Limits::default().mail_connections;
         let connections = Arc::new(Connections::new(source, most));
@@ -361,20 +404,25 @@ impl Site {
         let sessions = Arc::new(sessions.unwrap());
         let checks = Arc::new(Checks::new(connections.clone(), Duration::from_secs(30)));
         let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
+        let socket = smtp.map(|smtp| smtp.socket.clone());
+        let mut outbox = Outbox::open(home.path(), socket, clock.clone()).unwrap();
+        outbox.patience = Duration::from_secs(1);
+        let outbox = Arc::new(outbox);
         let mut app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
             Turns::new(Cleaner::inside()),
-            checks,
             sessions,
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
             Guard::new(&Limits::default()),
             Arc::new(watches),
+            outbox.clone(),
         );
         app.files = page;
         Self {
-            _home: home,
+            home,
             time,
             server,
+            outbox,
             router: router(app),
             base: if base == "/" { "" } else { base },
             host,
@@ -383,6 +431,18 @@ impl Site {
 
     fn own() -> Self {
         Self::new("/", "webmail.example.org")
+    }
+
+    fn sending() -> (Self, Arc<Smtp>) {
+        let Self { home, server, .. } = Self::own();
+        let smtp = Smtp::start(home.path());
+        let own = "webmail.example.org";
+        (Self::built("/", own, home, server, Some(&smtp)), smtp)
+    }
+
+    fn restarted(self, smtp: &Smtp) -> Self {
+        let Self { home, server, .. } = self;
+        Self::built("/", "webmail.example.org", home, server, Some(smtp))
     }
 
     fn panel() -> Self {
@@ -424,6 +484,13 @@ impl Site {
 
     async fn act(&self, own: &str, jar: &str, body: &Value) -> Answer {
         let path = format!("{own}/letters/act");
+        let request = self.change(&path).header("cookie", jar);
+        self.send(request.body(body.to_string().into()).unwrap())
+            .await
+    }
+
+    async fn mail(&self, own: &str, jar: &str, body: &Value) -> Answer {
+        let path = format!("{own}/send");
         let request = self.change(&path).header("cookie", jar);
         self.send(request.body(body.to_string().into()).unwrap())
             .await
@@ -1440,4 +1507,239 @@ async fn what_is_not_of_the_page_is_not_found() {
     let bare = Request::builder().uri("/webmail/");
     let answer = site.send(bare.body(Body::empty()).unwrap()).await;
     assert_eq!(answer.code(), (400, "bad_request"));
+}
+
+fn fresh_number() -> String {
+    Token::<16>::fresh().unwrap().text().to_string()
+}
+
+fn to_boris() -> Value {
+    json!({
+        "number": fresh_number(),
+        "to": [{ "name": "Борис", "address": "boris@example.org" }],
+        "bcc": [{ "address": "clara@example.org" }],
+        "subject": "Привет",
+        "text": "Первая\nвторая",
+    })
+}
+
+fn state(answer: &Answer) -> (u16, &str) {
+    let state = answer.body["state"].as_str();
+    (answer.status, state.unwrap_or_else(|| answer.code().1))
+}
+
+const SENT: (u16, &str) = (200, "sent");
+const WITHOUT_COPY: (u16, &str) = (200, "sent_without_copy");
+const UNKNOWN: (u16, &str) = (200, "unknown");
+const SENDING: (u16, &str) = (200, "sending");
+const AWAY: (u16, &str) = (503, "mail_unavailable");
+
+#[tokio::test]
+async fn a_letter_is_sent_and_kept_once_for_its_number() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    assert_eq!(site.me(&jar).await.body["canSend"], true);
+    let mut letter = to_boris();
+    letter["answers"] = json!({ "kind": "reply", "folder": "INBOX", "uidValidity": 9, "uid": 7 });
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let site = site.restarted(&smtp);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap().clone();
+    let copies = site.server.copies.lock().unwrap().clone();
+    assert_eq!((sent.len(), copies.len()), (1, 1));
+    assert!(sent[0].contains("\r\nIn-Reply-To: <7@example.org>\r\n"));
+    assert!(!sent[0].contains("clara"));
+    assert_eq!(
+        copies[0],
+        format!("Bcc: <clara@example.org>\r\n{}", sent[0])
+    );
+    let orders = site.server.orders.lock().unwrap().clone();
+    let marked = Action::Mark {
+        add: vec![Mark::Answered],
+        remove: Vec::new(),
+    };
+    assert_eq!((orders[0].uids[0], &orders[0].action), (7, &marked));
+}
+
+#[tokio::test]
+async fn an_answer_to_a_letter_that_is_gone_goes_without_its_thread() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let mut letter = to_boris();
+    letter["answers"] = json!({ "kind": "reply", "folder": "INBOX", "uidValidity": 9, "uid": 3 });
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert!(!smtp.letters.lock().unwrap()[0].contains("In-Reply-To"));
+}
+
+#[tokio::test]
+async fn a_letter_that_was_lost_after_its_end_is_never_sent_again() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = to_boris();
+    smtp.answer(|command| match command {
+        "." => None,
+        _ => usual(command),
+    });
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), UNKNOWN);
+    smtp.answer(usual);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), UNKNOWN);
+    let site = site.restarted(&smtp);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), UNKNOWN);
+    assert_eq!(smtp.letters.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_letter_that_was_refused_or_cut_before_its_end_may_be_sent_again() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = to_boris();
+    for (step, answer, wanted) in [
+        ("DATA", None, AWAY),
+        ("DATA", Some("421 4.3.2 closing"), AWAY),
+        (".", Some("451 4.7.1 too many"), (503, "try_later")),
+        (".", Some("554 5.7.1 no"), (422, "letter_refused")),
+        (".", Some("552 5.3.4 large"), (413, "letter_too_large")),
+    ] {
+        smtp.answer(move |command| match command == step {
+            true => answer,
+            false => usual(command),
+        });
+        assert_eq!(state(&site.mail(&own, &jar, &letter).await), wanted);
+    }
+    smtp.letters.lock().unwrap().clear();
+    smtp.answer(usual);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert_eq!(smtp.letters.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn two_requests_with_one_number_wait_for_one_letter() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = to_boris();
+    let slow = smtp.hold.lock().await;
+    let (one, other) = tokio::join!(
+        site.mail(&own, &jar, &letter),
+        site.mail(&own, &jar, &letter)
+    );
+    assert_eq!((state(&one), state(&other)), (SENDING, SENDING));
+    drop(slow);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert_eq!(smtp.letters.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_mailbox_has_eight_letters_on_the_way_and_all_of_them_go() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let slow = smtp.hold.lock().await;
+    let letters: Vec<_> = (0..9).map(|_| to_boris()).collect();
+    let first = letters[..8]
+        .iter()
+        .map(|letter| site.mail(&own, &jar, letter));
+    for answer in join_all(first).await {
+        assert_eq!(state(&answer), SENDING);
+    }
+    let ninth = site.mail(&own, &jar, &letters[8]).await;
+    assert_eq!(state(&ninth), (503, "try_later"));
+    assert_eq!(state(&site.mail(&own, &jar, &letters[0]).await), SENDING);
+    drop(slow);
+    let settled = timeout(Duration::from_secs(20), site.outbox.settled());
+    settled.await.unwrap();
+    assert_eq!(smtp.letters.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn a_letter_whose_copy_is_refused_is_still_sent() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = to_boris();
+    *site.server.is_full.lock().unwrap() = true;
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), WITHOUT_COPY);
+    *site.server.is_full.lock().unwrap() = false;
+    let site = site.restarted(&smtp);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), WITHOUT_COPY);
+    assert_eq!(smtp.letters.lock().unwrap().len(), 1);
+    assert!(site.server.copies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_password_ends_the_sessions_only_when_the_mailbox_refuses_it_too() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    smtp.answer(|command| match command.starts_with("AUTH") {
+        true => Some("535 5.7.8 wrong"),
+        false => usual(command),
+    });
+    assert_eq!(state(&site.mail(&own, &jar, &to_boris()).await), AWAY);
+    assert_eq!(site.me(&jar).await.status, 200);
+    site.server.set("anna@example.org", &NEW);
+    let answer = site.mail(&own, &jar, &to_boris()).await;
+    assert_eq!(answer.code(), SIGNED_OUT);
+    assert!(answer.takes_the_session());
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_become_a_letter_never_reaches_the_server() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let changed = |key: &str, value: Value| {
+        let mut letter = to_boris();
+        letter[key] = value;
+        letter
+    };
+    let evil = "anna@example.org>\r\nRCPT TO:<x@evil.example";
+    let people = vec![json!({ "address": "a@example.org" }); 100];
+    let bad = (400, "bad_request");
+    for (letter, wanted) in [
+        (
+            changed("to", json!([{ "address": evil }])),
+            (422, "recipients_refused"),
+        ),
+        (changed("to", json!(people)), bad),
+        (changed("subject", json!("a".repeat(1001))), bad),
+        (changed("number", json!("1")), bad),
+        (changed("from", json!("x@example.org")), bad),
+        (
+            changed("uploads", json!([fresh_number()])),
+            (410, "upload_gone"),
+        ),
+        (
+            changed("text", json!("a".repeat(SEND_MAX))),
+            (413, "letter_too_large"),
+        ),
+    ] {
+        let answer = site.mail(&own, &jar, &letter).await;
+        assert_eq!(state(&answer), wanted);
+        if wanted.0 == 422 {
+            assert_eq!(answer.body["recipients"], json!([evil]));
+        }
+    }
+    let nobody = json!({ "number": fresh_number(), "to": [], "subject": "", "text": "" });
+    assert_eq!(state(&site.mail(&own, &jar, &nobody).await), bad);
+    assert_eq!(site.mail(&own, "", &to_boris()).await.code(), SIGNED_OUT);
+    assert!(smtp.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_socket_nothing_is_sent() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    assert_eq!(site.me(&jar).await.body["canSend"], false);
+    let refused = (409, "no_sending");
+    assert_eq!(state(&site.mail(&own, &jar, &to_boris()).await), refused);
+    let path = format!("{own}/uploads/{}/remove", fresh_number());
+    assert_eq!(state(&site.post(&path, &jar).await), refused);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_words_of_a_letter_are_given_to_be_quoted() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let path = format!("{own}/letter/text?folder=INBOX&uidValidity=9&uid=7");
+    let answer = site.get(&path, &jar).await;
+    let text = answer.body["text"].as_str().unwrap();
+    assert!(text.contains("Hi") && !text.contains("alert"));
+    assert_eq!(answer.body["isCut"], false);
 }

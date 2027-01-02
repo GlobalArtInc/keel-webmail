@@ -152,6 +152,10 @@ impl Drop for Reading {
 }
 
 impl Watches {
+    pub(crate) fn checks(&self) -> Arc<Checks> {
+        self.checks.clone()
+    }
+
     pub(crate) fn new(
         connections: Arc<Connections>,
         sessions: Arc<Sessions>,

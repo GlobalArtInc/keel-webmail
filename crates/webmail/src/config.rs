@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub struct Config {
     pub socket: PathBuf,
     pub imap_socket: PathBuf,
+    pub smtp_socket: Option<PathBuf>,
     pub state_dir: PathBuf,
     #[serde(default)]
     pub base_path: BasePath,
@@ -144,7 +145,10 @@ impl Config {
             ("socket", &config.socket),
             ("imap_socket", &config.imap_socket),
             ("state_dir", &config.state_dir),
-        ] {
+        ]
+        .into_iter()
+        .chain(config.smtp_socket.iter().map(|own| ("smtp_socket", own)))
+        {
             if !value.is_absolute() {
                 return Err(ConfigError::Invalid {
                     path: path.to_owned(),
@@ -180,6 +184,7 @@ mod tests {
     fn what_is_left_out_takes_its_default() {
         let config = parse("").unwrap();
         assert!(config.base_path.is_root());
+        assert_eq!(config.smtp_socket, None);
         assert_eq!(config.limits.failures_per_address.get(), 20);
         assert_eq!(config.limits.failures_per_mailbox.get(), 10);
         assert_eq!(config.limits.mail_connections.get(), 60);
@@ -205,6 +210,7 @@ mod tests {
             ),
             ("log:\n  level: loud\n", "log.level"),
             ("base_path: webmail\n", "base_path"),
+            ("smtp_socket: submit.sock\n", "smtp_socket"),
             ("colour: red\n", "colour"),
         ] {
             let error = parse(more).unwrap_err();

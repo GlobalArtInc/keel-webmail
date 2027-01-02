@@ -36,7 +36,7 @@ async fn acted(
     app.judged(&session.address, outcome).await
 }
 
-async fn carried_out(
+pub(super) async fn carried_out(
     app: &App,
     session: &Session,
     ticket: Ticket,

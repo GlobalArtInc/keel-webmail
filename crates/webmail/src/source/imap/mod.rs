@@ -1,5 +1,6 @@
 mod act;
 mod changes;
+mod keep;
 mod letter;
 mod listing;
 mod meter;
@@ -34,6 +35,7 @@ use super::{
     Page, Place, Refusal, Since, Source, Tell, Which,
 };
 use crate::address::Address;
+use crate::letter::Composed;
 use crate::secret::Secret;
 
 #[cfg(fuzzing)]
@@ -536,6 +538,19 @@ impl Mailbox for Open {
         self.carry_out(order).await
     }
 
+    async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal> {
+        self.fields_of_thread(which).await
+    }
+
+    async fn keep(
+        &mut self,
+        hidden: &[u8],
+        letter: &Composed,
+        is_begun: &mut bool,
+    ) -> Result<(), Refusal> {
+        self.keep_copy(hidden, letter, is_begun).await
+    }
+
     async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal> {
         self.begin_watch(standings).await
     }
@@ -624,7 +639,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use mail_parser::Encoding;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     use super::*;
@@ -708,7 +723,7 @@ mod tests {
         assert!(matches!(refusal.err(), Some(Refusal::Unavailable(_))));
     }
 
-    pub(super) async fn opened(answer: impl Fn(&str) -> String + Send + 'static) -> Open {
+    pub(super) async fn opened(answer_to: impl Fn(&str) -> String + Send + 'static) -> Open {
         let (near, far) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let (read, mut write) = far.into_split();
@@ -726,11 +741,23 @@ mod tests {
                     "ENABLE QRESYNC" if is_selected => "TAG BAD Not now.\r\n".to_owned(),
                     "ENABLE QRESYNC" => "* ENABLED QRESYNC\r\nTAG OK done\r\n".to_owned(),
                     _ if command.starts_with("LOGIN") => "TAG OK in\r\n".to_owned(),
-                    _ => answer(command),
+                    _ => answer_to(command),
                 };
-                let answer = answer.replace("TAG", tag);
-                if write.write_all(answer.as_bytes()).await.is_err() {
+                if write
+                    .write_all(answer.replace("TAG", tag).as_bytes())
+                    .await
+                    .is_err()
+                {
                     return;
+                }
+                if answer.starts_with('+') {
+                    let length = command.rsplit_once('{').unwrap().1;
+                    let length: usize = length.trim_end_matches('}').parse().unwrap();
+                    let mut literal = vec![0; length + 2];
+                    lines.get_mut().read_exact(&mut literal).await.unwrap();
+                    let answer = answer_to(&String::from_utf8(literal).unwrap());
+                    let answer = answer.replace("TAG", tag);
+                    write.write_all(answer.as_bytes()).await.unwrap();
                 }
             }
         });

@@ -9,13 +9,19 @@ use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::address;
 use crate::body::Body;
-use crate::secret::Secret;
+use crate::letter::{AnswerKind, Draft};
+use crate::secret::{Secret, Token};
 use crate::source::{
     Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Opened, Order, Page, Person,
+    Which,
 };
 
 const LETTERS_MAX: usize = 500;
+const RECIPIENTS_MAX: usize = 100;
+const LINE_MAX: usize = 1000;
+const FILES_MAX: usize = 20;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -266,11 +272,60 @@ struct Answers {
     parts: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AnswerKind {
-    Reply,
-    Forward,
+impl Send {
+    pub(crate) fn draft(self) -> Result<Draft, Failure> {
+        let people = [&self.to, &self.cc, &self.bcc].into_iter().flatten();
+        let is_short = |text: &str| text.chars().count() <= LINE_MAX;
+        let is_within = (1..=RECIPIENTS_MAX).contains(&people.clone().count())
+            && people.clone().all(|one| is_short(&one.name))
+            && is_short(&self.subject)
+            && self.uploads.len() <= FILES_MAX
+            && self
+                .uploads
+                .iter()
+                .all(|one| Token::<16>::parse(one).is_some());
+        let number = Token::parse(&self.number).filter(|_| is_within);
+        let number = number.ok_or(Code::BadRequest)?;
+        let answers = match self.answers {
+            Some(answers) => Some(answers.read().ok_or(Code::BadRequest)?),
+            None => None,
+        };
+        let mut wrong = Vec::new();
+        let [to, cc, bcc] = [self.to, self.cc, self.bcc].map(|people| {
+            let parsed = people.into_iter().filter_map(|one| {
+                let parsed = address::Recipient::parse(one.name, one.address.clone());
+                if parsed.is_none() {
+                    wrong.push(one.address);
+                }
+                parsed
+            });
+            parsed.collect()
+        });
+        if !wrong.is_empty() {
+            return Err(Failure::of_recipients(wrong));
+        }
+        Ok(Draft {
+            number,
+            to,
+            cc,
+            bcc,
+            subject: self.subject,
+            text: self.text,
+            answers,
+            has_files: !self.uploads.is_empty(),
+        })
+    }
+}
+
+impl Answers {
+    fn read(self) -> Option<(AnswerKind, Which)> {
+        let which = Which {
+            folder: FolderName::parse(&self.folder)?,
+            uid_validity: self.uid_validity,
+            uid: self.uid.get(),
+        };
+        self.parts.is_empty().then_some((self.kind, which))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -300,7 +355,6 @@ pub(crate) struct NewUpload {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[expect(dead_code, reason = "files are not taken yet")]
 pub(crate) struct Upload {
     upload: String,
     received: u32,

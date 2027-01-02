@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::body::{Cleaner, Turns};
@@ -16,6 +16,7 @@ use crate::config::{Config, Level, Log, LogFormat};
 use crate::connections::Connections;
 use crate::guard::Guard;
 use crate::http::{App, listen, router};
+use crate::outbox::Outbox;
 use crate::page::has_page;
 use crate::session::{Sessions, system_clock};
 use crate::socket;
@@ -25,6 +26,7 @@ use crate::watches::Watches;
 const SWEEP_EVERY: Duration = Duration::from_mins(10);
 const PART_EVERY: Duration = Duration::from_secs(5);
 const STREAMS: usize = 256;
+const LETTERS_WITHIN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -77,8 +79,10 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
     let clock = system_clock();
     let sessions = Sessions::open(config.state_dir.join("sessions"), clock.clone());
     let sessions = Arc::new(sessions.map_err(unusable)?);
-    let browsers = Browsers::open(config.state_dir.join("devices"), clock);
+    let browsers = Browsers::open(config.state_dir.join("devices"), clock.clone());
     let browsers = Arc::new(browsers.map_err(unusable)?);
+    let outbox = Outbox::open(&config.state_dir, config.smtp_socket, clock);
+    let outbox = Arc::new(outbox.map_err(unusable)?);
     let mut terminate = signal(SignalKind::terminate()).map_err(RunError::Signals)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(RunError::Signals)?;
     let listener = socket::bind(&config.socket).map_err(|source| RunError::Socket {
@@ -103,19 +107,19 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
     let watches = Arc::new(Watches::new(
         connections.clone(),
         sessions.clone(),
-        checks.clone(),
+        checks,
         streams,
     ));
     let app = App::new(
         config.base_path,
         Turns::new(cleaner),
-        checks,
         sessions.clone(),
         browsers.clone(),
         guard,
         watches.clone(),
+        outbox.clone(),
     );
-    let sweeper = tokio::spawn(sweep(sessions, browsers));
+    let sweeper = tokio::spawn(sweep(sessions, browsers, outbox.clone()));
     let parter = tokio::spawn(part_with_idle(connections, watches.clone()));
     tracing::info!(socket = %config.socket.display(), "listening");
     let served = listen(
@@ -128,6 +132,9 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
         },
     );
     let served = served.await;
+    if timeout(LETTERS_WITHIN, outbox.settled()).await.is_err() {
+        tracing::warn!("the program ends while a letter is being sent");
+    }
     sweeper.abort();
     parter.abort();
     served.map_err(RunError::Serve)
@@ -164,15 +171,17 @@ fn alone(state: &Path) -> Result<File, RunError> {
     }
 }
 
-async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>) {
+async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>, outbox: Arc<Outbox>) {
     let mut turns = interval(SWEEP_EVERY);
     turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         turns.tick().await;
         let (sessions, browsers) = (sessions.clone(), browsers.clone());
+        let outbox = outbox.clone();
         let swept = tokio::task::spawn_blocking(move || {
             let ended = sessions.sweep();
             browsers.sweep()?;
+            outbox.sweep()?;
             ended
         })
         .await;

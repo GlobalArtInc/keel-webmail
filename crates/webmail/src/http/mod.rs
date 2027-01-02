@@ -33,6 +33,7 @@ use crate::checks::Checks;
 use crate::config::BasePath;
 use crate::connections::{Connections, Ticket};
 use crate::guard::{Guard, Subject};
+use crate::outbox::Outbox;
 use crate::page::{Files, built_in};
 use crate::secret::Secret;
 use crate::session::{Session, Sessions};
@@ -58,6 +59,7 @@ pub(crate) struct App {
     browsers: Arc<Browsers>,
     guard: Arc<Guard>,
     watches: Arc<Watches>,
+    outbox: Arc<Outbox>,
     turns: Turns,
     downloads: Downloads,
     files: Files,
@@ -67,12 +69,13 @@ impl App {
     pub(crate) fn new(
         base: BasePath,
         turns: Turns,
-        checks: Arc<Checks>,
         sessions: Arc<Sessions>,
         browsers: Arc<Browsers>,
         guard: Arc<Guard>,
         watches: Arc<Watches>,
+        outbox: Arc<Outbox>,
     ) -> Self {
+        let checks = watches.checks();
         Self {
             base,
             turns,
@@ -82,6 +85,7 @@ impl App {
             browsers,
             guard,
             watches,
+            outbox,
             downloads: Downloads::new(),
             files: built_in,
         }
@@ -251,7 +255,7 @@ async fn sign_in(
     let me = Me {
         address: mailbox,
         number,
-        can_send: false,
+        can_send: app.outbox.can_send(),
     };
     let mut response = Json(me).into_response();
     let headers = response.headers_mut();
@@ -344,6 +348,6 @@ async fn seen(app: &App, headers: &HeaderMap) -> Result<Me, Failure> {
     Ok(Me {
         address: session.address.to_string(),
         number: session.number,
-        can_send: false,
+        can_send: app.outbox.can_send(),
     })
 }
