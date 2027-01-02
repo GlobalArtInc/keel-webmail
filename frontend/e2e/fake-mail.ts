@@ -359,7 +359,7 @@ export class FakeMail {
 
   private letter(response: ServerResponse, body: unknown): void {
     this.check('Send', body);
-    const isLost = (body as Send).uploads.some((name) => !this.uploads.has(name));
+    const isLost = (body as Send).uploads?.some((name) => !this.uploads.has(name)) ?? false;
     const answer = this.sendAnswers.shift() ?? (isLost ? { code: 'upload_gone' } : 'sent');
     if (answer === 'cut') {
       this.cut(response);
