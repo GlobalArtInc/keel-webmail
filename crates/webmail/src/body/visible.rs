@@ -10,6 +10,7 @@ const BODY: f32 = 14.0;
 const TEXT_MAX: usize = 4096;
 const BESIDE_MAX: usize = 300;
 const SIZES_MAX: usize = 16;
+const SIZE_MAX: f32 = 10_000.0;
 const EMPTY: [&str; 5] = ["br", "col", "hr", "img", "wbr"];
 const WITHIN_A_LINE: [&str; 30] = [
     "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "img",
@@ -60,7 +61,7 @@ impl Visible {
         size = style
             .and_then(|own| font_size(&own, around))
             .unwrap_or(size);
-        self.sizes.push(size);
+        self.sizes.push(size.min(SIZE_MAX));
     }
 
     pub(super) fn leave(&mut self, name: &str) {
@@ -179,6 +180,7 @@ fn font(size: &str) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::links::with_real_addresses;
     use super::*;
 
     #[test]
@@ -194,6 +196,17 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(font(size), wanted, "{size}");
+        }
+    }
+
+    #[test]
+    fn a_size_that_grows_without_end_hides_no_address() {
+        let link = "<a href=\"https://evil.example/\">bank<small> </small>.example</a>";
+        for name in ["big", "h1"] {
+            let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+            let html = format!("{}{link}{}", open.repeat(600), close.repeat(600));
+            let noted = with_real_addresses(&html);
+            assert!(noted.contains("evil.example</span>"), "{name}");
         }
     }
 }
