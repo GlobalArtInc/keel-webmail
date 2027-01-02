@@ -21,7 +21,7 @@ function pause(ms) {
   return new Promise((done) => setTimeout(done, ms));
 }
 
-async function ask(url) {
+async function ask(url, pauses) {
   for (let attempt = 0; ; attempt += 1) {
     let failure;
     try {
@@ -45,16 +45,20 @@ async function ask(url) {
       }
       failure = error.cause?.code ? `${error.message}: ${error.cause.code}` : error.message;
     }
-    if (attempt === PAUSES.length) {
+    if (attempt === pauses.length) {
       throw new Error(`GET ${url} failed: ${failure}`);
     }
-    await pause(PAUSES[attempt]);
+    await pause(pauses[attempt]);
   }
 }
 
-export async function published() {
+export function committed(language) {
+  return JSON.parse(readFileSync(new URL(`words/${language}.json`, ROOT)));
+}
+
+export async function published(pauses = PAUSES) {
   const { url, distribution, prefix } = JSON.parse(readFileSync(new URL('words.json', ROOT)));
-  const release = await ask(`${url}/public/v1/ota/${distribution}/bundles`);
+  const release = await ask(`${url}/public/v1/ota/${distribution}/bundles`, pauses);
   const words = {};
   for (const language of LANGUAGES) {
     const messages = release === null ? {} : release.translations?.[language];
@@ -72,6 +76,9 @@ export async function published() {
 
 async function main() {
   const { version, words } = await published();
+  if (LANGUAGES.some((language) => Object.keys(words[language]).length === 0)) {
+    throw new Error('the release has no words, the files are left as they are');
+  }
   const directory = new URL('words/', ROOT);
   mkdirSync(directory, { recursive: true });
   for (const language of LANGUAGES) {
@@ -80,7 +87,7 @@ async function main() {
     const count = Object.keys(words[language]).length;
     console.log(`${fileURLToPath(file)}: ${count} keys`);
   }
-  console.log(version === null ? 'there is no release yet' : `release ${version}`);
+  console.log(`release ${version}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

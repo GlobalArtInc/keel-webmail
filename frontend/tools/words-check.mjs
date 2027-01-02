@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { LANGUAGES, published } from './words.mjs';
+import { committed, LANGUAGES } from './words.mjs';
 
 const source = readFileSync(
   new URL('../apps/webmail/src/app/words/keys.ts', import.meta.url),
@@ -17,10 +17,12 @@ function placeholders(text) {
     .join(', ');
 }
 
-const { words } = await published();
+const words = Object.fromEntries(LANGUAGES.map((language) => [language, committed(language)]));
 const problems = [];
 for (const key of keys) {
-  const missing = LANGUAGES.filter((language) => !(key in words[language]));
+  const missing = LANGUAGES.filter(
+    (language) => typeof words[language][key] !== 'string' || words[language][key] === '',
+  );
   if (missing.length > 0) {
     problems.push(`${key}: no text in ${missing.join(', ')}`);
     continue;
@@ -32,8 +34,8 @@ for (const key of keys) {
 }
 
 if (problems.length > 0) {
-  console.error(`${problems.length} of ${keys.length} keys are not ready in the published release`);
+  console.error(`${problems.length} of ${keys.length} keys are not ready in frontend/words`);
   console.error(problems.join('\n'));
   process.exit(1);
 }
-console.log(`all ${keys.length} keys are published in ${LANGUAGES.join(' and ')}`);
+console.log(`all ${keys.length} keys have words in ${LANGUAGES.join(' and ')}`);

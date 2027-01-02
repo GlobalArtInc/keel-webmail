@@ -28,13 +28,19 @@ The program does all of this. It matters to whoever serves the page with somethi
 
 ## Words
 
-There are no dictionaries in git. `pnpm words` takes the published release of the OwnLate project
-named in `frontend/words.json` and keeps the keys that start with `webmail.` in `frontend/words/`.
-`pnpm build` does it first. The browser chooses the language: Russian, or else English. A key without
-a published text is shown as it is. A release keeps the words that were published when it was built.
+The dictionaries are `frontend/words/en.json` and `ru.json`, and they are in git. A build, the tests,
+the stand and a release take them from there and ask no translation service. The browser chooses the
+language: Russian, or else English. A key without a text is shown as it is.
 
 The keys the client uses are listed in `frontend/apps/webmail/src/app/words/keys.ts`.
-`pnpm words-check` fails and names the ones the release does not have.
+`pnpm words-check` needs no network: it fails and names the keys that have no text in one of the two
+files, or whose texts name different placeholders.
+
+The texts are written in the OwnLate project named in `frontend/words.json`. `pnpm words` takes its
+published release and writes the keys that start with `webmail.` over the two files; commit what it
+changed. It is the only command that fails without the translation service, and it tries again
+for some minutes before it gives up. CI runs `pnpm words-drift`, which only warns when the files differ
+from the published release or the service cannot be reached.
 
 ## Types
 

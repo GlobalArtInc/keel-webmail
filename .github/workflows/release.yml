@@ -57,7 +57,7 @@ jobs:
       - name: Set up the frontend toolchain
         uses: ./.github/actions/frontend-setup
 
-      - name: Build the page with the published words
+      - name: Build the page with the words of the repository
         working-directory: frontend
         run: |
           node tools/words-check.mjs

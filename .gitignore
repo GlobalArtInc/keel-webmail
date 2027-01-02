@@ -10,5 +10,4 @@
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
-/frontend/words
 /frontend/e2e/screens
