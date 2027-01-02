@@ -114,6 +114,53 @@ test('opens a letter in a frame without scripts and marks it read', async ({ pag
   await expect(badge(page, 'INBOX')).toHaveText('2');
 });
 
+test('lists the files of a letter and downloads them one by one', async ({ page, mail }) => {
+  mail.contents = {
+    cc: [{ name: 'Clara Ortiz', address: 'clara@example.net' }],
+    hasRemotePictures: true,
+  };
+  await enter(page, mail);
+  await openLetter(page, 'Glaze samples');
+  const files = page.getByTestId('attachment');
+  await expect(files).toHaveCount(2);
+  await expect(files.first()).toContainText('Test sheet.pdf');
+  await expect(files.first()).toContainText('1.5 MB');
+  await expect(page.getByTestId('letter-cc')).toContainText('clara@example.net');
+  await expect(page.getByTestId('letter-remote-pictures')).toBeVisible();
+  await expect(page.getByTestId('letter-reduced')).toHaveCount(0);
+  const started = page.waitForEvent('download');
+  await files.first().click();
+  const download = await started;
+  expect(download.suggestedFilename()).toBe('sheet.pdf');
+  expect(download.url()).toBe(
+    `${mail.origin}/api/m/184467/letter/part?folder=INBOX&uidValidity=100&uid=7&part=2`,
+  );
+});
+
+test('tells that a letter is shown as text and offers the whole of it', async ({ page, mail }) => {
+  mail.contents = { isReduced: true, attachments: [] };
+  await enter(page, mail);
+  await openLetter(page, 'Glaze samples');
+  await expect(page.getByTestId('letter-reduced').getByRole('link')).toHaveAttribute(
+    'href',
+    'api/m/184467/letter/raw?folder=INBOX&uidValidity=100&uid=7',
+  );
+  await expect(page.getByTestId('attachment')).toHaveCount(0);
+});
+
+test('keeps the mailbox when the files of a letter cannot be told', async ({ page, mail }) => {
+  mail.refuseContents = { code: 'not_found' };
+  await enter(page, mail);
+  await openLetter(page, 'Glaze samples');
+  const failed = page.getByTestId('letter-failed');
+  await expect(failed).toBeVisible();
+  await expect(page.getByTestId('letter-body')).toBeVisible();
+  mail.refuseContents = null;
+  await failed.getByRole('button').click();
+  await expect(page.getByTestId('attachment')).toHaveCount(2);
+  await expect(failed).toHaveCount(0);
+});
+
 for (const style of ['html,body{height:100%}', 'body{min-height:100vh;margin:16px}']) {
   test(`fits the frame once to a letter styled ${style}`, async ({ page, mail }) => {
     mail.letterStyle = style;

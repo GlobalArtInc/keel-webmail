@@ -54,7 +54,9 @@ export class Answered {
     const path = new URL(address, this.origin).pathname;
     if (path === '/webmail/') {
       response.setHeader('content-type', 'text/html; charset=utf-8');
-      response.end(`<!doctype html><iframe sandbox="${SANDBOX}" src="api/m/1/letter/body"></iframe>`);
+      response.end(
+        `<!doctype html><iframe sandbox="${SANDBOX}" src="api/m/1/letter/body"></iframe>`,
+      );
       return;
     }
     this.asked.push(address);

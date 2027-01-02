@@ -166,7 +166,7 @@ fn named(line: &[u8], params: &BodyParams<'_>, key: &str) -> Option<String> {
             match byte {
                 b'"' if !is_coded => field.push(b'_'),
                 b'\\' if !is_coded => field.extend_from_slice(b"\\\\"),
-                b'"' | b'\\' | b';' | b' ' => {}
+                b'"' | b'\\' | b';' | b' ' if is_coded => {}
                 _ => field.push(*byte),
             }
         }

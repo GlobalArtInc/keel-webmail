@@ -78,6 +78,35 @@ time {
   white-space: nowrap;
 }
 
+.note {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 0 0 12px;
+  color: var(--phx-ink-muted);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.note phx-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.note a,
+.again {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.again {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
 .none {
   display: flex;
   flex: 1;

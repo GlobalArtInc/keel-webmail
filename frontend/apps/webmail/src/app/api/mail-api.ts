@@ -1,7 +1,16 @@
 import { Injectable } from '@angular/core';
 import { Subject } from 'rxjs';
 import { ApiError } from './api-error';
-import { Act, Changes, Failure, Folders, Letters, Me, SignIn } from './contracts.generated';
+import {
+  Act,
+  Changes,
+  Contents,
+  Failure,
+  Folders,
+  Letters,
+  Me,
+  SignIn,
+} from './contracts.generated';
 
 const ANSWER_WITHIN = 35_000;
 
@@ -11,6 +20,13 @@ export interface ChangesQuery {
   since: string | null;
   from: number | null;
   to: number | null;
+}
+
+export interface LetterAddresses {
+  contents: string;
+  body: string;
+  part: string;
+  raw: string;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -70,13 +86,23 @@ export class MailApi {
     return response.body;
   }
 
-  bodyUrl(box: string, folder: string, uidValidity: number, uid: number): string {
+  contents(address: string): Promise<Contents> {
+    return this.read<Contents>(address);
+  }
+
+  addresses(box: string, folder: string, uidValidity: number, uid: number): LetterAddresses {
     const query = new URLSearchParams({
       folder,
       uidValidity: String(uidValidity),
       uid: String(uid),
     });
-    return `${mailbox(box)}/letter/body?${query}`;
+    const letter = `${mailbox(box)}/letter`;
+    return {
+      contents: `${letter}?${query}`,
+      body: `${letter}/body?${query}`,
+      part: `${letter}/part?${query}`,
+      raw: `${letter}/raw?${query}`,
+    };
   }
 
   private async read<T>(path: string): Promise<T> {
@@ -111,7 +137,7 @@ export class MailApi {
     if (error.code === 'signed_out') {
       this.lost.next();
     }
-    const box = /^api\/m\/([^/]+)\//.exec(path)?.[1];
+    const box = /^api\/m\/([^/]+)\/(?!letter\?)/.exec(path)?.[1];
     if (error.code === 'not_found' && box !== undefined) {
       this.unknownBox.next(decodeURIComponent(box));
     }
