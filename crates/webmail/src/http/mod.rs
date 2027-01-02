@@ -1,7 +1,9 @@
 mod acting;
 mod cookies;
 mod events;
+mod fetching;
 mod listen;
+mod opening;
 mod reading;
 mod visitor;
 pub(crate) mod wire;
@@ -23,6 +25,7 @@ use axum::{Json, Router};
 use tokio::time::sleep_until;
 
 use crate::address::Address;
+use crate::body::Turns;
 use crate::browsers::{Browser, Browsers, mark};
 use crate::checks::Checks;
 use crate::config::BasePath;
@@ -32,6 +35,7 @@ use crate::secret::Secret;
 use crate::session::{Session, Sessions};
 use crate::source::Refusal;
 use crate::watches::Watches;
+use fetching::Downloads;
 pub(crate) use listen::listen;
 use visitor::{Visitor, admit};
 use wire::{Code, Failure, Me, SignIn};
@@ -50,12 +54,14 @@ pub(crate) struct App {
     browsers: Arc<Browsers>,
     guard: Arc<Guard>,
     watches: Arc<Watches>,
+    turns: Turns,
+    downloads: Downloads,
 }
 
 impl App {
     pub(crate) fn new(
         base: BasePath,
-        connections: Arc<Connections>,
+        turns: Turns,
         checks: Arc<Checks>,
         sessions: Arc<Sessions>,
         browsers: Arc<Browsers>,
@@ -64,12 +70,14 @@ impl App {
     ) -> Self {
         Self {
             base,
-            connections,
+            turns,
+            connections: checks.connections(),
             checks,
             sessions,
             browsers,
             guard,
             watches,
+            downloads: Downloads::new(),
         }
     }
 
@@ -108,6 +116,7 @@ impl App {
             Err(Refusal::NoFolder) => Err(Code::NoFolder.into()),
             Err(Refusal::NoTrash) => Err(Code::NoTrash.into()),
             Err(Refusal::FolderChanged) => Err(Code::FolderChanged.into()),
+            Err(Refusal::NoLetter) => Err(Code::NotFound.into()),
             Err(Refusal::Unreadable) => Err(away("the answer could not be read")),
             Err(Refusal::Unavailable(reason)) => Err(away(&reason)),
         }
@@ -137,6 +146,10 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/me", get(me))
         .route("/api/events", get(events::events))
         .route("/api/m/{box}/folders", get(reading::folders))
+        .route("/api/m/{box}/letter", get(opening::letter))
+        .route("/api/m/{box}/letter/body", get(opening::body))
+        .route("/api/m/{box}/letter/part", get(fetching::part))
+        .route("/api/m/{box}/letter/raw", get(fetching::raw))
         .route("/api/m/{box}/letters", get(reading::letters))
         .route("/api/m/{box}/letters/changes", get(reading::changes))
         .route("/api/m/{box}/letters/act", post(acting::act))

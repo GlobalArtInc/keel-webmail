@@ -7,18 +7,20 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
 use futures_util::StreamExt;
+use mail_parser::Encoding;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
 use super::*;
+use crate::body::Cleaner;
 use crate::config::Limits;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
 use crate::source::{
     Action, Cursor, Detail, Difference, Flag, Flagged, Folder, FolderName, Letter, Mailbox, Mark,
-    Order, Page, Person, Place, Role, Since, Source, Tell,
+    Order, PIECE, Page, Part, Person, Place, Role, Since, Source, Tell, TextPart, Which,
 };
 
 const START: u64 = 1_800_000_000;
@@ -88,6 +90,20 @@ fn letter(uid: u32) -> Letter {
         size: 10,
         start: String::new(),
         text: None,
+    }
+}
+
+const HTML: &str = "<p onclick=alert(1)>Hi <img src=\"cid:logo@example.org\" alt=\"Logo\">\
+                    <img src=\"https://evil.example/a.png\"></p><script>alert(1)</script>";
+
+fn listed(path: &str, name: &str, kind: &str) -> Part {
+    Part {
+        path: path.to_owned(),
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        size: 8,
+        encoding: Encoding::Base64,
+        id: (path == "2").then(|| "logo@example.org".to_owned()),
     }
 }
 
@@ -170,6 +186,59 @@ impl Mailbox for Opened {
         Ok(())
     }
 
+    async fn letter(
+        &mut self,
+        which: &Which,
+        detail: Detail,
+    ) -> Result<crate::source::Opened, Refusal> {
+        self.still()?;
+        let text = TextPart {
+            path: "1".to_owned(),
+            encoding: Encoding::None,
+            charset: "utf-8".to_owned(),
+            is_html: which.uid == 7,
+        };
+        match (which.uid_validity, which.uid, detail) {
+            (9, 7 | 8, Detail::Whole) => Ok(crate::source::Opened {
+                uid: which.uid,
+                cc: vec![Person {
+                    name: String::new(),
+                    address: "clara@example.org".to_owned(),
+                }],
+                subject: "Hello".to_owned(),
+                sent: Some("2027-01-01T00:04:05Z".to_owned()),
+                size: 100,
+                text: Some(text),
+                parts: vec![
+                    listed("2", "logo.png", "image/png"),
+                    listed("3", "Отчёт.svg", "image/svg+xml"),
+                ],
+                ..Default::default()
+            }),
+            (9, 6, Detail::Whole) => Err(Refusal::Unreadable),
+            (9, 6, Detail::Bounded) => Ok(crate::source::Opened {
+                uid: 6,
+                ..Default::default()
+            }),
+            (9, ..) => Err(Refusal::NoLetter),
+            _ => Err(Refusal::FolderChanged),
+        }
+    }
+
+    async fn piece(&mut self, which: &Which, path: &str, from: u32) -> Result<Vec<u8>, Refusal> {
+        self.still()?;
+        match (path, which.uid, from) {
+            ("1", 7, 0) => Ok(HTML.into()),
+            ("1", ..) => Ok(b"<b>Hi</b> https://example.org".to_vec()),
+            ("2", ..) => Ok(b"iVBORw0KGgo=".to_vec()),
+            ("3", ..) => Ok(b"PHN2Zz4=".to_vec()),
+            ("", 7 | 8, 0) => Ok(vec![b'a'; PIECE]),
+            ("", 4, from) if from < 3 * PIECE as u32 => Ok(vec![b'a'; PIECE]),
+            ("", 4 | 7, _) => Ok(b"end".to_vec()),
+            _ => Err(Refusal::NoLetter),
+        }
+    }
+
     async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
         self.still()?;
         if order.folder.as_str() == "Bare" {
@@ -235,6 +304,7 @@ struct Answer {
     status: u16,
     headers: HeaderMap,
     body: Value,
+    bytes: Vec<u8>,
 }
 
 impl Answer {
@@ -275,7 +345,7 @@ impl Site {
         let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
         let app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
-            connections,
+            Turns::new(Cleaner::inside()),
             checks,
             sessions,
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
@@ -323,6 +393,7 @@ impl Site {
             status: parts.status.as_u16(),
             headers: parts.headers,
             body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            bytes: bytes.to_vec(),
         }
     }
 
@@ -349,10 +420,14 @@ impl Site {
         self.send(request.body(Body::empty()).unwrap()).await
     }
 
-    async fn listen(&self, jar: &str) -> Response {
-        let request = self.request("GET", "/api/events").header("cookie", jar);
+    async fn open(&self, path: &str, jar: &str) -> Response {
+        let request = self.request("GET", path).header("cookie", jar);
         let request = request.body(Body::empty()).unwrap();
         self.router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn listen(&self, jar: &str) -> Response {
+        self.open("/api/events", jar).await
     }
 
     async fn me(&self, jar: &str) -> Answer {
@@ -1043,4 +1118,207 @@ async fn a_refused_password_ends_the_connections_of_the_whole_mailbox() {
     let answer = site.get(&folders(&first_box), &first).await;
     assert_eq!(answer.code(), SIGNED_OUT);
     assert!(answer.takes_the_session());
+}
+
+fn about(uid: u32) -> String {
+    format!("folder=INBOX&uidValidity=9&uid={uid}")
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_letter_is_answered_as_the_contract_says() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let letter = site.get(&format!("{own}/letter?{}", about(7)), &jar).await;
+    let wanted = json!({
+        "uid": 7, "from": null, "to": [], "replyTo": [], "hasMorePeople": false,
+        "cc": [{ "name": "", "address": "clara@example.org" }], "subject": "Hello",
+        "sent": "2027-01-01T00:04:05Z", "size": 100, "hasRemotePictures": true, "isReduced": false,
+        "attachments": [{ "part": "3", "name": "Отчёт.svg", "type": "image/svg+xml", "size": 8 }],
+    });
+    assert_eq!(letter.body, wanted);
+    let plain = site.get(&format!("{own}/letter?{}", about(8)), &jar).await;
+    assert_eq!(plain.body["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(plain.body["hasRemotePictures"], false);
+    let hostile = site.get(&format!("{own}/letter?{}", about(6)), &jar).await;
+    assert_eq!(hostile.body["isReduced"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_text_of_a_letter_may_be_framed_and_it_runs_nothing() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let answer = site
+        .get(&format!("{own}/letter/body?{}", about(7)), &jar)
+        .await;
+    assert_eq!(answer.status, 200);
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; \
+                  form-action 'none'; base-uri 'none'; frame-ancestors 'self'; \
+                  sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox";
+    assert_eq!(answer.headers[CONTENT_SECURITY_POLICY], policy);
+    assert_eq!(answer.headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(answer.headers["x-content-type-options"], "nosniff");
+    assert_eq!(answer.headers["referrer-policy"], "no-referrer");
+    assert_eq!(answer.headers["x-frame-options"], "SAMEORIGIN");
+    let page = String::from_utf8(answer.bytes).unwrap();
+    let picture = "part?folder=INBOX&amp;uidValidity=9&amp;uid=7&amp;part=2&amp;picture=true";
+    assert!(page.contains(picture), "{page}");
+    for gone in ["evil", "alert", "onclick"] {
+        assert!(!page.contains(gone), "{page}");
+    }
+    let plain = site
+        .get(&format!("{own}/letter/body?{}", about(8)), &jar)
+        .await;
+    let page = String::from_utf8(plain.bytes).unwrap();
+    assert!(page.contains("&lt;b&gt;Hi&lt;/b&gt; <a "), "{page}");
+    for (which, path, jar) in [
+        (
+            "a letter that is gone",
+            format!("letter/body?{}", about(5)),
+            jar.as_str(),
+        ),
+        ("no session", format!("letter/body?{}", about(7)), ""),
+        ("the contents", format!("letter?{}", about(7)), &jar),
+        ("a part", format!("letter/part?{}&part=3", about(7)), &jar),
+        ("the whole", format!("letter/raw?{}", about(7)), &jar),
+        ("the folders", "folders".to_owned(), &jar),
+    ] {
+        let answer = site.get(&format!("{own}/{path}"), jar).await;
+        let policy = answer.headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+        let is_closed = policy.contains("frame-ancestors 'none'");
+        assert!(is_closed, "{which}");
+        assert_eq!(answer.headers["x-frame-options"], "DENY", "{which}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_is_a_download_and_only_a_picture_is_shown() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let path = |rest: &str| format!("{own}/letter/part?{}&{rest}", about(7));
+    let file = site.get(&path("part=3"), &jar).await;
+    assert_eq!((file.status, file.bytes.as_slice()), (200, &b"<svg>"[..]));
+    assert_eq!(file.headers["content-type"], "application/octet-stream");
+    let name = "attachment; filename=\"_____.svg\"; \
+                filename*=UTF-8''%D0%9E%D1%82%D1%87%D1%91%D1%82%2Esvg";
+    assert_eq!(file.headers["content-disposition"], name);
+    assert_eq!(file.headers["x-content-type-options"], "nosniff");
+    let policy = file.headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.ends_with("; sandbox"), "{policy}");
+    let picture = site.get(&path("part=2&picture=true"), &jar).await;
+    assert_eq!(picture.headers["content-type"], "image/png");
+    let disposition = picture.headers["content-disposition"].to_str().unwrap();
+    assert!(disposition.starts_with("attachment;"));
+    let plain = site.get(&path("part=2"), &jar).await;
+    assert_eq!(plain.headers["content-type"], "application/octet-stream");
+    for none in [
+        "part=3&picture=true",
+        "part=1",
+        "part=4",
+        "part=2.1",
+        "part=",
+    ] {
+        let answer = site.get(&path(none), &jar).await;
+        assert_eq!(answer.code(), (404, "not_found"), "{none}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_letter_is_sent_by_pieces_and_a_lost_end_is_seen() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let raw = site
+        .get(&format!("{own}/letter/raw?{}", about(7)), &jar)
+        .await;
+    assert_eq!(raw.bytes.len(), PIECE + 3);
+    assert!(raw.bytes.ends_with(b"aend"));
+    let name = raw.headers["content-disposition"].to_str().unwrap();
+    assert!(name.starts_with("attachment; filename=\"letter-7.eml\";"));
+    for is_over in [false, true] {
+        let uid = if is_over { 7 } else { 8 };
+        let path = format!("{own}/letter/raw?{}", about(uid));
+        let response = site.open(&path, &jar).await;
+        assert_eq!(response.status(), 200);
+        let mut pieces = response.into_body().into_data_stream();
+        assert_eq!(pieces.next().await.unwrap().unwrap().len(), PIECE);
+        if is_over {
+            site.post("/api/sign-out", &jar).await;
+        }
+        assert!(pieces.next().await.unwrap().is_err());
+        assert!(pieces.next().await.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_keeps_its_connection_though_others_sign_out() {
+    let site = Site::own();
+    site.server.set("boris@example.org", &RIGHT);
+    let (jar, own) = site.enter().await;
+    let response = site
+        .open(&format!("{own}/letter/raw?{}", about(4)), &jar)
+        .await;
+    let mut pieces = response.into_body().into_data_stream();
+    assert!(pieces.next().await.unwrap().is_ok());
+    let before = site.server.asked.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        let other = site.sign_in("boris", &RIGHT, "").await.jar();
+        site.post("/api/sign-out", &other).await;
+        assert!(pieces.next().await.unwrap().is_ok());
+    }
+    assert!(pieces.next().await.is_none());
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), before + 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_so_many_downloads_of_a_session_are_open_at_one_time() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let path = format!("{own}/letter/raw?{}", about(4));
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        let response = site.open(&path, &jar).await;
+        assert_eq!(response.status(), 200);
+        open.push(response);
+    }
+    let refused = site.get(&path, &jar).await;
+    assert_eq!(refused.code(), (429, "too_many_streams"));
+    open.pop();
+    open.push(site.open(&path, &jar).await);
+    let part = format!("{own}/letter/part?{}&part=2", about(7));
+    let leave = async {
+        sleep(Duration::from_secs(1)).await;
+        site.post("/api/sign-out", &jar).await;
+        open.clear();
+    };
+    let (raw, part, ()) = tokio::join!(site.get(&path, &jar), site.get(&part, &jar), leave);
+    assert_eq!(raw.code(), SIGNED_OUT);
+    assert_eq!(part.code(), SIGNED_OUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_one_letter_is_checked_before_it_is_asked() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    for way in ["letter", "letter/body", "letter/raw", "letter/part"] {
+        let part = if way == "letter/part" { "&part=2" } else { "" };
+        let ask = async |query: &str| {
+            let path = format!("{own}/{way}?{query}{part}");
+            site.get(&path, &jar).await
+        };
+        for bad in [
+            "",
+            "folder=INBOX&uid=7",
+            "folder=INBOX&uidValidity=9",
+            "folder=INBOX&uidValidity=9&uid=0",
+            "folder=INBOX&uidValidity=9&uid=7&more=1",
+            "folder=&uidValidity=9&uid=7",
+            "folder=a%0D%0Ab&uidValidity=9&uid=7",
+        ] {
+            assert_eq!(ask(bad).await.code(), (400, "bad_request"), "{way} {bad}");
+        }
+        if way != "letter/raw" {
+            let other = ask("folder=INBOX&uidValidity=8&uid=7").await;
+            assert_eq!(other.code(), (409, "folder_changed"), "{way}");
+        }
+        assert_eq!(ask(&about(5)).await.code(), (404, "not_found"), "{way}");
+    }
 }

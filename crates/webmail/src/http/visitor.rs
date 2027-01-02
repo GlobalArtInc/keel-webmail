@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::header::{AsHeaderName, CONTENT_SECURITY_POLICY, HOST, ORIGIN};
+use axum::http::header::{AsHeaderName, CONTENT_SECURITY_POLICY, HOST, ORIGIN, X_FRAME_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,18 @@ const FIXED: [(&str, &str); 6] = [
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
 ];
+
+const LETTER: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; \
+    form-action 'none'; base-uri 'none'; frame-ancestors 'self'; \
+    sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox";
+const FOREIGN: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; \
+    frame-ancestors 'none'; sandbox";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Letter,
+    Foreign,
+}
 
 #[derive(Clone)]
 pub(crate) struct Visitor {
@@ -63,8 +75,24 @@ pub(crate) async fn admit(
         }
         Some(_) => Failure::from(Code::WrongOrigin).into_response(),
     };
+    let kind = response.extensions().get::<Kind>().copied();
     dress(response.headers_mut(), host.as_ref(), &shared.base);
+    if let Some(kind) = kind {
+        dress_apart(response.headers_mut(), kind);
+    }
     response
+}
+
+fn dress_apart(headers: &mut HeaderMap, kind: Kind) {
+    let policy = match kind {
+        Kind::Letter => LETTER,
+        Kind::Foreign => FOREIGN,
+    };
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
+    if kind == Kind::Letter {
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        headers.insert("x-dns-prefetch-control", HeaderValue::from_static("off"));
+    }
 }
 
 fn dress(headers: &mut HeaderMap, host: Option<&Host>, base: &BasePath) {

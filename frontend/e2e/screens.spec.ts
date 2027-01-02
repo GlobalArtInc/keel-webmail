@@ -52,5 +52,30 @@ for (const scheme of ['dark', 'light'] as const) {
       ).toBeVisible();
       await picture(page, info, `letter-${scheme}`);
     });
+
+    test('a letter with notes, a copy and a long name of a file', async ({ page, mail }, info) => {
+      mail.dictionary = 'built';
+      mail.contents = {
+        cc: [{ name: 'Clara Ortiz', address: 'clara@example.net' }],
+        hasRemotePictures: true,
+        isReduced: true,
+        attachments: [
+          {
+            part: '2',
+            name: `${'a long name '.repeat(12)}.pdf`,
+            type: 'application/pdf',
+            size: 900,
+          },
+        ],
+      };
+      await enter(page, mail);
+      await openLetter(page, GLAZE);
+      await expect(page.getByTestId('attachment')).toBeVisible();
+      expect(await smallest(page)).toBeGreaterThanOrEqual(14);
+      const view = await page.getByTestId('letter').boundingBox();
+      const file = await page.getByTestId('attachment').boundingBox();
+      expect(file!.x + file!.width).toBeLessThanOrEqual(view!.x + view!.width);
+      await picture(page, info, `letter-notes-${scheme}`);
+    });
   });
 }

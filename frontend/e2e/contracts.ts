@@ -17,7 +17,7 @@ const validators = new Map<string, ValidateFunction>(
 );
 
 export type Contract =
-  'Act' | 'Changes' | 'Event' | 'Failure' | 'Folders' | 'Letters' | 'Me' | 'SignIn';
+  'Act' | 'Changes' | 'Contents' | 'Event' | 'Failure' | 'Folders' | 'Letters' | 'Me' | 'SignIn';
 
 export function breaks(contract: Contract, value: unknown): string | null {
   const validate = validators.get(contract);

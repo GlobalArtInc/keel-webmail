@@ -232,7 +232,10 @@ impl Connections {
         outcome: Result<T, Refusal>,
     ) -> Option<Result<T, Refusal>> {
         match &outcome {
-            Ok(_) | Err(Refusal::NoFolder | Refusal::NoTrash | Refusal::FolderChanged) => {
+            Ok(_)
+            | Err(
+                Refusal::NoFolder | Refusal::NoTrash | Refusal::FolderChanged | Refusal::NoLetter,
+            ) => {
                 self.give_back(lease);
             }
             Err(Refusal::Unavailable(reason)) if lease.is_reused => {

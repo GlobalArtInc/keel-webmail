@@ -2,7 +2,9 @@
 
 `keel-webmail serve --config <file>` answers HTTP on a unix socket and reaches the mail server over
 another one. It needs no network: both sockets are files, and the process is meant to run without
-any other address family. The crate `keel-webmail` offers the same as `run(Config)`.
+any other address family. It starts itself once more for each letter of HTML, see
+[Cleaning in a process apart](#cleaning-in-a-process-apart); whoever builds the crate `keel-webmail` in
+has to offer that command too.
 
 ## Settings
 
@@ -36,6 +38,8 @@ only the group of the server in front may open it. With `base_path` the path is 
 
 The headers of a request have 15 seconds to arrive. A connection that is kept open without a request
 is closed after the same time. The answer to a request begins within 30 seconds, or it is `too_slow`.
+A connection that takes nothing of its answer for a minute is closed, so a reader that stopped does not
+keep one of the places of `http_connections`.
 
 ## The mail server
 
@@ -82,6 +86,10 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
 | `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
 | `POST m/{box}/letters/act` | `Act` | `204` |
+| `GET m/{box}/letter?folder=&uidValidity=&uid=` | none | `200` with `Contents` |
+| `GET m/{box}/letter/body?folder=&uidValidity=&uid=` | none | `200` with a page of HTML for a frame |
+| `GET m/{box}/letter/part?folder=&uidValidity=&uid=&part=` | none | `200` with the bytes of one part |
+| `GET m/{box}/letter/raw?folder=&uidValidity=&uid=` | none | `200` with the whole letter as it was sent |
 | `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
@@ -97,7 +105,8 @@ Every failure is a `Failure` with a `code`.
 - `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
   its end again.
 - `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
-  256, or half of `http_connections` when that is less.
+  256, or half of `http_connections` when that is less. For `letter/part` and `letter/raw`: 16 downloads
+  of the session or 48 of the mailbox are open, and none of them ended within 20 seconds.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -149,6 +158,121 @@ server could not read one of the letters. On that page `start` is empty and `has
 shown as far as it goes, and an address that the cut may have shortened is left out. A letter without
 readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
 the others nor the next page.
+
+## An open letter
+
+`uidValidity` is that of the page the letter was listed on. When it is no longer that of the folder the
+answer is `folder_changed`; a letter or a part that is not there is `not_found`. Opening a letter does
+not mark it as read.
+
+`Contents` names up to 500 people in each of `to`, `cc` and `replyTo`, from the first 32 KiB of each
+field; `hasMorePeople` says that there were more. `attachments` are the parts that are not on the page of
+the letter: neither its text, nor another form of that text, nor a picture the text shows. At most 1000
+are listed. `part` is the number to ask `letter/part` with, and `size` is counted from the encoded size.
+`name` is the last part of the path that was sent, at most 150 characters and an ending, without control
+marks, the marks that turn the direction of text and the invisible ones.
+
+### The page of the letter
+
+The HTML of a stranger is cleaned on the server and shown in a frame that runs nothing. A script would
+have to pass three refusals that do not lean on each other: the cleaning, `default-src 'none'` of the
+policy of the page, and its `sandbox` without `allow-scripts`.
+
+- **Cleaning** keeps a list of tags and attributes and drops everything else. There are no scripts,
+  styles of a page, forms, frames, drawings, media, `id` and `class`. In `style` only color, font,
+  alignment, margins, borders and width are kept, as plain words, numbers and colors: no function but
+  a color, no negative length, no unit of the window. A background is a color and never a picture, in
+  `bgcolor` as well. The height of `html` and `body` cannot be set, since the client measures the page.
+- **Links** lead to `http`, `https` and `mailto` only, and open apart without a referrer. When the text
+  of a link looks like an address and the link leads to another host, the real one stands next to it,
+  its end when it is long. The text is what a person sees, together with what touches it on the same
+  line, so an address split into two links is one address. Words that stand instead of a picture count;
+  marks without a width do not, and neither does text that is smaller than the text around it. A name
+  of a host with letters outside of ASCII is always told, as `xn--`, since it may look like another.
+  Of `mailto` every recipient is compared: the ones before the `?` are shown first, and a long list
+  ends with the number of the rest. This is a help and no guarantee: text in the color of its
+  background is read as if it were seen, and an address drawn by the place of its parts is not.
+- **Pictures** come only from the letter itself (`cid:`), through `letter/part`. Those from the internet
+  are left out, and `hasRemotePictures` says so. A part of another type than the pictures below stays
+  among the attachments, though the text refers to it.
+- **Limits**: 3 MiB of the encoded part and 1 MiB of text. What a letter of that size unfolds into is
+  bounded by the process it is cleaned in, see below.
+- A letter that was not cleaned is shown as its text without markup, and `isReduced` says so. It is
+  also `true`, with an empty page, when the structure of the letter cannot be read.
+- The cleaning ends with the cleaner: the addresses next to links are added before its last pass, so
+  nothing is added to what it let through.
+
+A text without HTML is shown as it is, with its `http` and `https` addresses as links.
+
+This is the only answer that may be framed, by the same origin. Every other one, a failure of this
+address included, says `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+
+### Cleaning in a process apart
+
+A short text can unfold into millions of nodes, and only the parser itself knows which one does. So the
+letter is not judged before it is cleaned: the service starts a child for it, and the limits are those
+of the system. The child sets them on itself before it reads anything, and ends without an answer when
+it cannot:
+
+| Limit | Value | Beyond it |
+|---|---|---|
+| Memory (`RLIMIT_DATA`, Linux) | 64 MiB | the child ends itself |
+| Time of the processor (`RLIMIT_CPU`) | 1 second | the kernel ends it |
+| Dumps (`RLIMIT_CORE`, `PR_SET_DUMPABLE`) | none | a letter never gets to the disk that way |
+| Time by the clock | 2 seconds | the service ends it |
+| The answer | 4 MiB | the service ends it |
+
+On Linux it also names itself to the kernel as the first to end when memory runs out
+(`oom_score_adj` 1000). Elsewhere the client works without the limit of memory and is meant for
+development only.
+
+The child has an empty environment and `/` as its directory, and inherits the rest: the namespaces, the
+filters of system calls and the lack of a network. It reads one line of JSON, the pictures of the letter
+by their `Content-ID`, and then the HTML; it answers with one line of JSON, `has_remote_pictures` and
+`pictures`, and then the clean HTML. The answer counts only when it is whole and the child ended with
+the code 0. Anything else is the text of the letter, and a line in the journal with the way the child
+ended and nothing of the letter.
+
+**Turns.** Two children run at one time and one for each mailbox, so a mailbox full of hostile letters
+does not hold up the others. A letter waits 2 seconds for its turn and is shown as text after that. A
+turn is over when the child is dead and not when the request is: whoever breaks requests off starts no
+third one.
+
+When the service starts it cleans a letter of its own. If that fails, an `error` in the journal says so,
+the service runs, and every letter is shown as text.
+
+**In another program.** `run(Config, Cleaner)` takes the program to start and its arguments. The program
+has to call `clean_letter()` for them before it does anything else, above all before it starts a
+runtime, a log or threads, and end with the code it returns:
+
+```rust
+let cleaner = Cleaner {
+    program: "/proc/self/exe".into(),
+    args: vec!["clean-letter".into()],
+};
+```
+
+`/proc/self/exe` is the program that runs, also after its file was replaced by a newer one. The path has
+to be absolute.
+
+**In a unit of systemd.** Two children take up to 128 MiB besides the service, and `TasksMax` needs room
+for them. With `MemoryMax` the unit needs `OOMPolicy=continue`: by default systemd stops the whole
+service when the kernel ends any process of it, and a hostile letter would do just that.
+
+### Files
+
+`letter/part` and `letter/raw` are always downloads: `Content-Disposition: attachment`,
+`application/octet-stream`, `nosniff` and a policy with `sandbox`, so no bytes of a stranger open as a
+page of this origin. With `picture=true` a part is answered with the type of a picture, when its first
+bytes are those of PNG, JPEG, GIF, WebP or AVIF, and is `not_found` otherwise. SVG is none of them.
+
+A part is read from the mail server and passed on in pieces of 256 KiB, and the next piece is asked for
+when the browser took the last one. A download therefore holds well under 1 MiB of memory and its length
+needs no limit: it is never longer than the letter the mail server took in. Their number has one, see
+`too_many_streams`. Between pieces a download holds no connection to the mail server, and it ends with
+the session. When it breaks off, so does the
+connection: a cut file is never told to be whole. The 30 seconds for an answer are counted until its
+first bytes, then for each piece anew.
 
 ## Events
 
@@ -232,7 +356,8 @@ browser that asked.
 
 It never holds passwords, cookies or what was typed as a login that failed, and nothing of a letter: no
 subjects, no addresses of senders, no names of folders. Of an error of the mail server only its code is
-written.
+written. Of a fault in the program only its place in the code is written, since the words of a fault may
+quote what was being read.
 
 The IMAP library writes every command, the password included, to the crate `log` at the level `trace`,
 so the crate `keel-webmail` compiles that level out, which silences `trace` of everyone in the same
@@ -240,7 +365,14 @@ program who writes through `log`, and does not build when it is on.
 
 ## Stand
 
-`cargo fuzz run folder_name` checks that the name of a folder is always one argument of a command.
+`cargo fuzz run folder_name` checks that the name of a folder is always one argument of a command,
+`letter_html` that cleaned HTML holds nothing but what is allowed, without a child and its limits, and
+`letter_parts` that a part is unpacked by pieces as at once, and that the name of a file is only a name.
 
 `hack/stand/run.sh <binary>` runs the client without a network against Dovecot of Debian 13 in a
-container. CI does it on every pull request.
+container with 256 MiB for everything, where two letters that unfold are opened at once. CI does it on
+every pull request. With a second argument, a directory, it leaves there the pages of its letters as
+they were answered, the hostile ones of `hack/stand/letters` among them, and `LETTERS=<directory> pnpm
+e2e:letters` opens them in Chromium: nothing may run, and nothing may be asked for outside of the
+letter. The same is checked with the letters as they were sent, so the frame is known to hold without
+the cleaning.

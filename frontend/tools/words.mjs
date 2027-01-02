@@ -3,7 +3,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const LANGUAGES = ['en', 'ru'];
 const ROOT = new URL('../', import.meta.url);
-const PAUSES = [2000, 5000, 15_000, 30_000];
+const PAUSES = [2000, 5000, 15_000, 30_000, 60_000, 60_000];
 
 export function flatten(messages, prefix = '') {
   const keys = {};

@@ -5,5 +5,9 @@ yanked = "warn"
 unused-allowed-license = "deny"
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
 exceptions = [
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    { crate = "idna_mapping", allow = ["Unicode-3.0"] },
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+    { crate = "unicode-normalization", allow = ["Unicode-3.0"] },
 ]

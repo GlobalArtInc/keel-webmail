@@ -4,6 +4,7 @@ mod letter;
 mod listing;
 mod meter;
 mod numbers;
+mod parts;
 mod quote;
 mod watch;
 
@@ -22,19 +23,23 @@ use async_trait::async_trait;
 use tokio::net::UnixStream;
 use tokio::time::{Instant, timeout};
 
-use self::letter::{FIELD_BYTES, fill, uid};
+use self::letter::{FIELD_BYTES, WHOLE_FIELD_BYTES, fill, fill_whole, uid};
 use self::listing::Listing;
 use self::meter::{ANSWER_MAX, LIST_MAX, Metered};
 use self::numbers::set;
 use self::quote::plain;
 use super::text::{START_BYTES, start};
 use super::{
-    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, Order, PAGE, Page, Place,
-    Refusal, Since, Source, Tell,
+    Cursor, Detail, Difference, Folder, FolderName, Letter, Mailbox, Opened, Order, PAGE, PIECE,
+    Page, Place, Refusal, Since, Source, Tell, Which,
 };
 use crate::address::Address;
 use crate::secret::Secret;
 
+#[cfg(fuzzing)]
+pub(crate) use self::letter::read_any_field;
+#[cfg(fuzzing)]
+pub(crate) use self::parts::names_of_any_part;
 pub(crate) use self::quote::quoted;
 
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);
@@ -42,6 +47,7 @@ const SIGN_OUT_WITHIN: Duration = Duration::from_secs(3);
 const ROUNDS: usize = 3;
 const ABOUT: &str = "UID FLAGS INTERNALDATE RFC822.SIZE";
 const FIELDS: [&str; 3] = ["FROM", "TO", "SUBJECT"];
+const WHOLE_FIELDS: [&str; 6] = ["FROM", "TO", "CC", "REPLY-TO", "SUBJECT", "DATE"];
 const LIST: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))";
 
 pub(crate) struct Imap {
@@ -360,6 +366,14 @@ impl Open {
         letters.retain(|_, letter| letter.uid != 0);
         Ok(letters)
     }
+
+    async fn examine_same(&mut self, which: &Which) -> Result<(), Refusal> {
+        let (uid_validity, ..) = self.examine(&which.folder).await?;
+        match uid_validity == which.uid_validity {
+            true => Ok(()),
+            false => Err(Refusal::FolderChanged),
+        }
+    }
 }
 
 fn is_from_the_file(attribute: &AttributeValue<'_>) -> bool {
@@ -463,6 +477,59 @@ impl Mailbox for Open {
             .await?;
         }
         Ok(())
+    }
+
+    async fn letter(&mut self, which: &Which, detail: Detail) -> Result<Opened, Refusal> {
+        self.examine_same(which).await?;
+        let mut items = vec!["UID RFC822.SIZE".to_owned()];
+        if detail == Detail::Whole {
+            items.push("BODYSTRUCTURE".to_owned());
+        }
+        items.extend(
+            WHOLE_FIELDS
+                .map(|field| format!("BODY.PEEK[HEADER.FIELDS ({field})]<0.{WHOLE_FIELD_BYTES}>")),
+        );
+        let mut opened = Opened::default();
+        let fetch = format!("UID FETCH {} ({})", which.uid, items.join(" "));
+        self.ask(&fetch, |line, response| {
+            if let Response::Fetch(_, attributes) = response
+                && uid(attributes) == Some(which.uid)
+            {
+                fill_whole(&mut opened, line, attributes);
+            }
+        })
+        .await?;
+        match opened.uid {
+            0 => Err(Refusal::NoLetter),
+            _ => Ok(opened),
+        }
+    }
+
+    async fn piece(&mut self, which: &Which, path: &str, from: u32) -> Result<Vec<u8>, Refusal> {
+        self.examine_same(which).await?;
+        let mut found = None;
+        let fetch = format!(
+            "UID FETCH {} (UID BODY.PEEK[{path}]<{from}.{PIECE}>)",
+            which.uid
+        );
+        self.ask(&fetch, |line, response| {
+            let Response::Fetch(_, attributes) = response else {
+                return;
+            };
+            if uid(attributes) != Some(which.uid) {
+                return;
+            }
+            for attribute in attributes {
+                if let AttributeValue::BodySection { data, .. } = attribute {
+                    found = match data {
+                        Some(data) => Some(plain(line, data).into_owned()),
+                        None => (from == 0).then(Vec::new),
+                    };
+                }
+            }
+        })
+        .await?;
+        found.ok_or(Refusal::NoLetter)
     }
 
     async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
@@ -986,5 +1053,91 @@ mod tests {
         open.text_start(&mut letters).await.unwrap();
         let starts: Vec<_> = letters.iter().map(|one| one.start.as_str()).collect();
         assert_eq!(starts, ["a \"b\"", "", "seven", ""]);
+    }
+
+    fn which(uid_validity: u32) -> Which {
+        Which {
+            folder: inbox(),
+            uid_validity,
+            uid: 7,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_letter_is_asked_for_once_and_is_not_marked() {
+        let mut open = opened(|command| {
+            if command.starts_with("EXAMINE") {
+                return "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n".to_owned();
+            }
+            assert!(command.starts_with(
+                "UID FETCH 7 (UID RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM)]<0.32768> "
+            ));
+            assert_eq!(command.matches("BODY.PEEK[").count(), 6, "{command}");
+            "* 2 FETCH (UID 8 RFC822.SIZE 1)\r\n\
+             * 1 FETCH (UID 7 RFC822.SIZE 10 \
+             BODYSTRUCTURE (\"text\" \"html\" NIL NIL NIL \"7bit\" 5 1) \
+             BODY[HEADER.FIELDS (SUBJECT)]<0> {15}\r\nSubject: Hi\r\n\r\n)\r\nTAG OK done\r\n"
+                .to_owned()
+        })
+        .await;
+        let letter = open.letter(&which(9), Detail::Whole).await.unwrap();
+        assert_eq!((letter.uid, letter.size), (7, 10));
+        assert_eq!(letter.subject, "Hi");
+        assert!(letter.text.unwrap().is_html);
+    }
+
+    #[tokio::test]
+    async fn a_letter_that_is_gone_or_of_another_folder_is_told_apart() {
+        let mut open = opened(|command| match command.split(' ').next() {
+            Some("EXAMINE") => {
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n".to_owned()
+            }
+            Some("STATUS") => "* STATUS \"INBOX\" (UIDVALIDITY 9)\r\nTAG OK done\r\n".to_owned(),
+            _ => "TAG OK done\r\n".to_owned(),
+        })
+        .await;
+        let other = open.letter(&which(8), Detail::Whole).await;
+        assert_eq!(other, Err(Refusal::FolderChanged));
+        assert_eq!(
+            open.piece(&which(8), "1", 0).await,
+            Err(Refusal::FolderChanged)
+        );
+        let gone = open.letter(&which(9), Detail::Whole).await;
+        assert_eq!(gone, Err(Refusal::NoLetter));
+        assert_eq!(open.piece(&which(9), "1", 0).await, Err(Refusal::NoLetter));
+    }
+
+    #[tokio::test]
+    async fn a_part_is_read_by_pieces() {
+        let mut open = opened(|command| {
+            let data = match command {
+                "UID FETCH 7 (UID BODY.PEEK[1.2]<0.262144>)" => "{3}\r\na\\b",
+                "UID FETCH 7 (UID BODY.PEEK[]<262144.262144>)" => "\"a\\\\b\"",
+                "UID FETCH 7 (UID BODY.PEEK[1.2]<524288.262144>)" => "\"\"",
+                "UID FETCH 7 (UID BODY.PEEK[2]<262144.262144>)"
+                | "UID FETCH 7 (UID BODY.PEEK[2]<0.262144>)" => "NIL",
+                _ if command.starts_with("UID FETCH") => panic!("{command}"),
+                _ if command.starts_with("STATUS") => {
+                    return "* STATUS \"INBOX\" (UIDVALIDITY 9)\r\nTAG OK done\r\n".to_owned();
+                }
+                _ => {
+                    return "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n"
+                        .to_owned();
+                }
+            };
+            format!("* 1 FETCH (UID 7 BODY[1]<0> {data})\r\nTAG OK done\r\n")
+        })
+        .await;
+        let piece = PIECE as u32;
+        for (path, from, wanted) in [
+            ("1.2", 0, &b"a\\b"[..]),
+            ("", piece, b"a\\b"),
+            ("1.2", 2 * piece, b""),
+            ("2", 0, b""),
+        ] {
+            assert_eq!(open.piece(&which(9), path, from).await.unwrap(), wanted);
+        }
+        let lost = open.piece(&which(9), "2", piece).await;
+        assert_eq!(lost, Err(Refusal::NoLetter));
     }
 }

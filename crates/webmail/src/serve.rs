@@ -9,6 +9,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing_subscriber::filter::LevelFilter;
 
+use crate::body::{Cleaner, Turns};
 use crate::browsers::Browsers;
 use crate::checks::Checks;
 use crate::config::{Config, Level, Log, LogFormat};
@@ -60,9 +61,13 @@ pub fn start_log(log: &Log) {
         LogFormat::Json => lines.json().init(),
         LogFormat::Text => lines.with_ansi(false).init(),
     }
+    std::panic::set_hook(Box::new(|fault| {
+        let place = fault.location().map(ToString::to_string);
+        tracing::error!(place, "a fault in the program");
+    }));
 }
 
-pub async fn run(config: Config) -> Result<(), RunError> {
+pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
     let _alone = alone(&config.state_dir)?;
     let unusable = |source| RunError::State {
         path: config.state_dir.clone(),
@@ -79,6 +84,12 @@ pub async fn run(config: Config) -> Result<(), RunError> {
         path: config.socket.clone(),
         source,
     })?;
+    if !cleaner.works().await {
+        tracing::error!(
+            program = %cleaner.program.display(),
+            "no letter can be cleaned, so each is shown as text",
+        );
+    }
     let guard = Guard::new(&config.limits);
     let source = Arc::new(Imap::new(config.imap_socket));
     let connections = Arc::new(Connections::new(source, config.limits.mail_connections));
@@ -93,7 +104,7 @@ pub async fn run(config: Config) -> Result<(), RunError> {
     ));
     let app = App::new(
         config.base_path,
-        connections.clone(),
+        Turns::new(cleaner),
         checks,
         sessions.clone(),
         browsers.clone(),

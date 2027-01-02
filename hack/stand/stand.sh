@@ -212,6 +212,7 @@ same "the process has a network namespace of its own" \
   "$([ "$(readlink "/proc/$PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] && echo yes)" yes
 same "nothing but a silent loopback is in it" \
   "$(nsenter --target "$PID" --net ip -br link | awk '{print $1, $2}')" "lo DOWN"
+same "letters can be cleaned in a process apart" "$(grep -c "no letter can be cleaned" "$JOURNAL")" 0
 same "the socket is closed to strangers" "$(stat -c %a "$SOCKET")" 660
 
 same "a wrong password is refused" "$(sign_in wrong anna@example.org nope) $(body wrong)" "401 $FAILED"
@@ -288,6 +289,168 @@ same "the pages have neither a gap nor a repeat" "$(for page in p1 p2 p3; do uid
   "$(seq 120 -1 1 | paste -sd' ')"
 same "the new letter is on the first page, decoded" \
   "$(letters p1 INBOX) $(field p1 '.letters[0] | "\(.subject)|\(.start)"')" "200 Привет|Привет, Anna"
+
+letter_of() {
+  {
+    printf 'From: Boris <boris@example.org>\r\nTo: Reader <%s>\r\nCc: Clara <clara@example.org>\r\n' "$READER"
+    printf 'Date: Fri, 01 Jan 2027 10:00:00 +0000\r\nSubject: %s\r\nMIME-Version: 1.0\r\n' "$1"
+    sed 's/$/\r/'
+  } >"$WORK/$1.eml"
+  doveadm save -u "$READER" -m Bodies <"$WORK/$1.eml"
+}
+
+about_letter() {
+  local uid
+  uid=$(doveadm search -u "$READER" mailbox Bodies header Subject "$1" | awk '{ print $2 }')
+  echo "folder=Bodies&uidValidity=$bodies&uid=$uid"
+}
+
+open_letter() {
+  local name=$1 about
+  about=$(about_letter "$name")
+  echo "$(ask "$name" "m/$box/letter?$about" "$reader") $(ask "$name.text" "m/$box/letter/body?$about" "$reader")"
+  cp "$WORK/$name.text.headers" "/answered/$name.headers"
+  cp "$WORK/$name.text.body" "/answered/$name.html"
+}
+
+as_base64() {
+  printf 'Content-Type: %s\nContent-Transfer-Encoding: base64\n%s\n\n' "$1" "$2"
+  base64 "$3"
+}
+
+doveadm mailbox create -u "$READER" Bodies
+bodies=$(doveadm mailbox status -u "$READER" uidvalidity Bodies | sed 's/.*uidvalidity=//')
+printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' |
+  base64 -d >"$WORK/logo"
+head -c 5000000 /dev/urandom >"$WORK/big"
+
+letter_of plain <<'EML'
+Content-Type: text/plain; charset=koi8-r
+Content-Transfer-Encoding: quoted-printable
+
+=F0=D2=C9=D7=C5=D4 <script>alert('ran')</script>=20
+See https://example.org/a?b=3Dc&d.
+EML
+letter_of html <<'EML'
+Content-Type: text/html; charset=utf-8
+
+<html><body><p style="color:red">Only <b>HTML</b></p></body></html>
+EML
+letter_of attached <<EML
+Content-Type: multipart/mixed; boundary=outer
+
+--outer
+Content-Type: multipart/alternative; boundary=inner
+
+--inner
+Content-Type: text/plain
+
+the plain words
+--inner
+Content-Type: multipart/related; boundary=near
+
+--near
+Content-Type: text/html
+
+<p>the rich words <img src="cid:logo@example.org" alt="Logo"></p>
+--near
+$(as_base64 image/png 'Content-ID: <logo@example.org>' "$WORK/logo")
+--near--
+--inner--
+--outer
+$(as_base64 image/svg+xml "Content-Disposition: attachment; filename*=utf-8''..%2F..%2Fphoto%E2%80%AEgpj.svg" "$WORK/logo")
+--outer
+$(as_base64 application/pdf 'Content-Disposition: attachment; filename="../../report.pdf"' "$WORK/big")
+--outer--
+EML
+{
+  printf 'Content-Type: text/html\n\n'
+  perl -e 'print "<div>" x 200_000'
+  printf "deep<img src=x onerror=alert('ran')>\n"
+} | letter_of deep
+letter_of charset <<'EML'
+Content-Type: text/html; charset=utf-7
+
++ADw-script+AD4-alert('ran')+ADw-/script+AD4-Invoice
+EML
+for hostile in /stand/letters/*.html; do
+  { printf 'Content-Type: text/html; charset=utf-8\n\n' && cat "$hostile"; } | letter_of "$(basename "$hostile" .html)"
+done
+
+same "a letter of text alone opens" "$(open_letter plain)" "200 200"
+same "its text is text, decoded, with a link" \
+  "$(grep -c "Привет &lt;script&gt;alert('ran')&lt;/script&gt;" "$WORK/plain.text.body") $(grep -c 'href="https://example.org/a?b=c&amp;d"' "$WORK/plain.text.body")" "1 1"
+same "the letter names everyone" \
+  "$(field plain '"\(.subject)|\(.from.address)|\(.to[0].address)|\(.cc[0].address)|\(.sent)|\(.attachments | length)|\(.isReduced)"')" \
+  "plain|boris@example.org|$READER|clara@example.org|2027-01-01T10:00:00Z|0|false"
+same "a letter of HTML alone opens" "$(open_letter html)" "200 200"
+same "its look is kept" "$(grep -c '<p style="color:red">Only <b>HTML</b></p>' "$WORK/html.text.body")" 1
+same "a letter with attachments opens" "$(open_letter attached)" "200 200"
+about=$(about_letter attached)
+same "the rich text is shown and not the plain one" \
+  "$(grep -c "the rich words" "$WORK/attached.text.body") $(grep -c "the plain words" "$WORK/attached.text.body" || true)" "1 0"
+same "its files are listed and the picture in the text is not" \
+  "$(field attached '[.attachments[] | "\(.part) \(.name) \(.type)"] | join("|")')" \
+  "2 photogpj.svg image/svg+xml|3 report.pdf application/pdf"
+same "the size of a file is told" \
+  "$(field attached '.attachments[1].size | . > 4900000 and . < 5100000')" true
+picture=$(sed -n 's/.*src="part?\([^"]*\)".*/\1/p' "$WORK/attached.text.body" | sed 's/&amp;/\&/g')
+same "the picture in the text is shown" \
+  "$(ask picture "m/$box/letter/part?$picture" "$reader") $(grep -ci '^content-type: image/png' "$WORK/picture.headers") $(cmp "$WORK/picture.body" "$WORK/logo" && echo whole)" "200 1 whole"
+cp "$WORK/picture.headers" /answered/picture.part
+cp "$WORK/picture.body" /answered/picture.bytes
+same "a large file comes whole" \
+  "$(ask big "m/$box/letter/part?$about&part=3" "$reader") $(cmp "$WORK/big.body" "$WORK/big" && echo whole)" "200 whole"
+same "a file is always a download" \
+  "$(grep -ciE '^(content-type: application/octet-stream|content-disposition: attachment; filename="report.pdf".*|content-security-policy: .*; sandbox|x-content-type-options: nosniff)' "$WORK/big.headers")" 4
+same "a letter comes whole as it was sent" \
+  "$(ask raw "m/$box/letter/raw?$about" "$reader") $(cmp "$WORK/raw.body" "$WORK/attached.eml" && echo whole)" "200 whole"
+same "a part that is not there is told" "$(ask none "m/$box/letter/part?$about&part=9" "$reader") $(body none)" \
+  '404 {"code":"not_found"}'
+same "a letter that is not there is told" \
+  "$(ask none "m/$box/letter?folder=Bodies&uidValidity=$bodies&uid=9999" "$reader") $(body none)" '404 {"code":"not_found"}'
+same "a letter of another folder is told" \
+  "$(ask none "m/$box/letter?folder=Bodies&uidValidity=1&uid=1" "$reader") $(body none)" '409 {"code":"folder_changed"}'
+same "a letter too deep to clean is shown as text" \
+  "$(open_letter deep) $(field deep .isReduced) $(grep -c deep "$WORK/deep.text.body") $(grep -c '<img' "$WORK/deep.text.body" || true)" \
+  "200 200 true 1 0"
+same "a charset that hides markup hides nothing" \
+  "$(open_letter charset) $(grep -c "alert" "$WORK/charset.text.body" || true)" "200 200 0"
+for hostile in /stand/letters/*.html; do
+  name=$(basename "$hostile" .html)
+  same "the hostile letter $name opens without what it brought" \
+    "$(open_letter "$name") $(grep -ciE "<(script|svg|math|style|link|meta|base|form|input|iframe|object)[^a-z{]" <(sed 's/<style>[^<]*<\/style>//; s/<meta [^>]*>//g' "$WORK/$name.text.body") || true)" \
+    "200 200 0"
+done
+same "pictures of the internet are told about" "$(field pictures .hasRemotePictures) $(field html .hasRemotePictures)" "true false"
+
+{
+  printf 'Content-Type: text/html\n\n<math><annotation-xml encoding="text/html"><section>'
+  perl -e 'print map { "<font a$_>" } 1 .. 150'
+  printf '</section>'
+  perl -e 'print "<nav>x</nav>" x 19_000, "\n"'
+} | letter_of unfolding
+mailbox other@example.org "$RIGHT"
+doveadm save -u other@example.org -m INBOX <"$WORK/unfolding.eml"
+same "another reader signs in" "$(sign_in other other@example.org "$RIGHT")" 200
+theirs="folder=INBOX&uid=1&uidValidity=$(doveadm mailbox status -u other@example.org uidvalidity INBOX | sed 's/.*uidvalidity=//')"
+ask unfolding "m/$box/letter/body?$(about_letter unfolding)" "$reader" >"$WORK/unfolding.status" &
+one_of_two=$!
+ask unfolding_too "m/$(field other .box)/letter/body?$theirs" "$(jar other)" >"$WORK/unfolding_too.status" &
+wait "$one_of_two" "$!"
+echo "     they took: $(cat "$WORK/unfolding.time") and $(cat "$WORK/unfolding_too.time")"
+same "two letters that unfold in two mailboxes at once are shown as text" \
+  "$(cat "$WORK/unfolding.status") $(cat "$WORK/unfolding_too.status") $(
+    cat "$WORK"/unfolding{,_too}.body | grep -oE '<(nav|font|div class="text")' | sort | uniq -c | xargs)" \
+  '200 200 2 <div class=text'
+same "the process goes on and nothing is left of theirs" \
+  "$(kill -0 "$PID" && echo on) $(pgrep -c -P "$PID" || true)" "on 0"
+same "the next letter is cleaned" "$(open_letter html) $(field html .isReduced)" "200 200 false"
+same "the other reader signs out" "$(change out sign-out "$(jar other)")" 204
+
+same "opening a letter does not mark it" "$(held Bodies seen)" ""
+same "the process did not keep the letters in memory" \
+  "$(awk '/VmHWM/ { print ($2 < 150000) ? "small" : "large: " $2 }' "/proc/$PID/status")" small
 
 seed '.&BCEERwQ1BEIEMA-' 1 60
 letters before Счета >/dev/null
@@ -471,7 +634,7 @@ same "the reader signs out" "$(change out sign-out "$reader")" 204
 same "the last stream ends" "$(over_within "$first_listener" 2)" over
 sleep 1
 same "no connection is left after it" "$(connections)" 0
-for hidden in "Letter 1" Привет "The text" Счета Archive Desk boris@ clara@; do
+for hidden in "Letter 1" Привет "The text" Счета Archive Desk boris@ clara@ report.pdf "the rich words" evil.example; do
   same "nothing of the letters is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done
 

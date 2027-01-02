@@ -14,6 +14,7 @@ unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.dependencies]
+ammonia = "4.2.9"
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
@@ -21,22 +22,27 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 encodify = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+html5ever = "0.40"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
+idna_adapter = "=1.1.0"
 keel-webmail = { path = "crates/webmail" }
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
 mail-parser = { version = "1.1.2", features = ["full_encoding"] }
+percent-encoding = "2"
 ring = "0.17"
+rustix = { version = "1", features = ["process"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util", "process"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+url = "2"
 zeroize = "1"
 
 [profile.dev]

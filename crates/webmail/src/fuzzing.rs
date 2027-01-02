@@ -1,6 +1,9 @@
 use encodify::utf7;
+use mail_parser::Encoding;
 
-use crate::source::{FolderName, quoted};
+use crate::body;
+use crate::source::{self, FolderName, is_hidden, quoted};
+use crate::unpack::Unpacker;
 
 pub fn folder_name(text: &str) {
     let is_refused = text.is_empty() || text.len() > 1000 || text.contains(['\0', '\r', '\n']);
@@ -28,4 +31,33 @@ pub fn folder_name(text: &str) {
         });
     }
     assert_eq!(utf7::IMAP.decode(&read).as_deref(), Ok(text));
+}
+
+pub fn letter_html(html: &str) {
+    body::assert_cleans(html);
+}
+
+pub fn letter_parts(bytes: &[u8]) {
+    let Some((first, sent)) = bytes.split_first() else {
+        return;
+    };
+    let encodings = [Encoding::None, Encoding::Base64, Encoding::QuotedPrintable];
+    let encoding = encodings[usize::from(first & 3) % encodings.len()];
+    source::read_any_part(encoding, first & 4 != 0, sent);
+    source::read_any_field(sent);
+    let mut whole = Unpacker::new(encoding);
+    let mut at_once = whole.take(sent.to_vec());
+    whole.finish(&mut at_once);
+    let mut cut = Unpacker::new(encoding);
+    let mut by_pieces = Vec::new();
+    for piece in sent.chunks(usize::from(first >> 3) + 1) {
+        by_pieces.extend(cut.take(piece.to_vec()));
+    }
+    cut.finish(&mut by_pieces);
+    assert_eq!(at_once, by_pieces);
+    for name in source::names_of_any_part(sent) {
+        assert!(!name.is_empty() && name.chars().count() <= 161);
+        let is_bad = |mark: char| mark.is_control() || is_hidden(mark) || "/\\".contains(mark);
+        assert!(!name.contains(is_bad));
+    }
 }

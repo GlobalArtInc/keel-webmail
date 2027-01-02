@@ -5,6 +5,7 @@ import { extname, join, normalize } from 'node:path';
 import {
   Act,
   Code,
+  Contents,
   Folder,
   Letter,
   MailEvent,
@@ -63,6 +64,8 @@ export class FakeMail {
   number = BOX;
   reloadOnce = false;
   letterStyle = '';
+  contents: Partial<Contents> = {};
+  refuseContents: Refusal | null = null;
   refuseSignIn: Refusal | null = null;
   refuseAct: Refusal | null = null;
   dictionary: Record<string, string> | 'built' = {};
@@ -245,6 +248,12 @@ export class FakeMail {
     } else if (path === `m/${this.number}/letters/act`) {
       await this.gate;
       this.act(response, body);
+    } else if (path === `m/${this.number}/letter`) {
+      this.opened(response, query);
+    } else if (path === `m/${this.number}/letter/part`) {
+      response.setHeader('content-type', 'application/octet-stream');
+      response.setHeader('content-disposition', 'attachment; filename="sheet.pdf"');
+      response.end(`the part ${query.get('part')}`);
     } else if (path === `m/${this.number}/letter/body`) {
       this.body(response, query);
     } else {
@@ -375,10 +384,43 @@ export class FakeMail {
     response.writeHead(204).end();
   }
 
-  private body(response: ServerResponse, query: URLSearchParams): void {
+  private asked(query: URLSearchParams): Letter | null {
     const box = this.boxes.get(query.get('folder') ?? '');
     const letter = box?.letters.find((each) => each.uid === Number(query.get('uid')));
-    if (!box || !letter || Number(query.get('uidValidity')) !== box.uidValidity) {
+    return box && Number(query.get('uidValidity')) === box.uidValidity ? (letter ?? null) : null;
+  }
+
+  private opened(response: ServerResponse, query: URLSearchParams): void {
+    const letter = this.asked(query);
+    if (!letter || this.refuseContents) {
+      this.refuse(response, this.refuseContents ?? { code: 'not_found' });
+      return;
+    }
+    this.send(response, 'Contents', {
+      uid: letter.uid,
+      from: letter.from,
+      to: letter.to,
+      cc: [],
+      replyTo: [],
+      hasMorePeople: false,
+      subject: letter.subject,
+      sent: letter.received,
+      size: letter.size,
+      attachments: letter.hasAttachments
+        ? [
+            { part: '2', name: 'Test sheet.pdf', type: 'application/pdf', size: 1_572_864 },
+            { part: '3', name: 'Tiles by the window.jpg', type: 'image/jpeg', size: 20_480 },
+          ]
+        : [],
+      hasRemotePictures: false,
+      isReduced: false,
+      ...this.contents,
+    });
+  }
+
+  private body(response: ServerResponse, query: URLSearchParams): void {
+    const letter = this.asked(query);
+    if (!letter) {
       this.refuse(response, { code: 'not_found' });
       return;
     }

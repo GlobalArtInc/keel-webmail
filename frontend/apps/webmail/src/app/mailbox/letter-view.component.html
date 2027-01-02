@@ -88,10 +88,46 @@
             <span class="mail-hidden">{{ view.recipientAddresses }}</span>
           </div>
         }
+        @if (copies(); as copies) {
+          <div class="to" data-testid="letter-cc" [title]="copies.addresses">
+            {{ 'webmail.letter.cc' | word: { names: copies.names } }}
+            <span class="mail-hidden">{{ copies.addresses }}</span>
+          </div>
+        }
       </div>
       <time>{{ view.date }}</time>
     </div>
-    <mail-letter-frame [address]="view.body" />
+    @if (contents()?.isReduced) {
+      <p class="note" data-testid="letter-reduced">
+        <phx-icon name="info" [size]="18" />
+        <span>
+          {{ 'webmail.letter.reduced' | word }}
+          <a [href]="view.addresses.raw" download>{{ 'webmail.letter.download_letter' | word }}</a>
+        </span>
+      </p>
+    }
+    @if (contents()?.hasRemotePictures) {
+      <p class="note" data-testid="letter-remote-pictures">
+        <phx-icon name="image" [size]="18" />
+        <span>{{ 'webmail.letter.remote_pictures' | word }}</span>
+      </p>
+    }
+    <mail-letter-frame [address]="view.addresses.body" />
+    @if (contents(); as contents) {
+      @if (contents.attachments.length > 0) {
+        <mail-attachments [attachments]="contents.attachments" [address]="view.addresses.part" />
+      }
+    } @else if (loading.error()) {
+      <p class="note" role="alert" data-testid="letter-failed">
+        <phx-icon name="triangle-alert" [size]="18" />
+        <span>
+          {{ 'webmail.letter.contents_failed' | word }}
+          <button type="button" class="again" (click)="loading.reload()">
+            {{ 'webmail.common.retry' | word }}
+          </button>
+        </span>
+      </p>
+    }
   </article>
 } @else {
   <div class="none">
