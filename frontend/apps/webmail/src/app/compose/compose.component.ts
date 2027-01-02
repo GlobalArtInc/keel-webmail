@@ -301,9 +301,10 @@ function percent(item: UploadItem<File>): number {
 }
 
 function focusBack(opener: HTMLElement | null): void {
-  if (opener?.isConnected && opener.checkVisibility({ visibilityProperty: true })) {
-    opener.focus();
-    return;
-  }
-  document.querySelector<HTMLElement>('[data-testid="compose"], phx-topbar button')?.focus();
+  const others = document.querySelectorAll<HTMLElement>(
+    '[data-testid="compose"], phx-topbar button',
+  );
+  [opener, ...others]
+    .find((each) => each?.isConnected && each.checkVisibility({ visibilityProperty: true }))
+    ?.focus();
 }

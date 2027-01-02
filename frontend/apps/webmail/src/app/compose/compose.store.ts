@@ -288,7 +288,8 @@ export class ComposeStore {
       return;
     }
     const isBroken = people.some((label) => recipientOf(label) === null);
-    if (isBroken || people.length > MOST_PEOPLE || this.excess()) {
+    const files = this.uploads().map((item) => item.file);
+    if (isBroken || people.length > MOST_PEOPLE || excessOf([...letter.parts, ...files])) {
       return;
     }
     if (letter.subject.trim() === '') {
@@ -415,7 +416,7 @@ export class ComposeStore {
         return;
       }
       try {
-        const { state } = await this.api.sendLetter(held.box, held.pending);
+        const { state } = await this.api.send(held.box, held.pending);
         if (held !== this.held()) {
           return;
         }
@@ -482,7 +483,7 @@ export class ComposeStore {
     const refused = error instanceof ApiError ? error.recipients : [];
     held.pending = null;
     if (code === 'recipients_refused' && refused.length > 0) {
-      this.patch({ phase: 'editing', refused, isBccShown: this.composing()!.bcc.length > 0 });
+      this.patch({ phase: 'editing', refused });
       return;
     }
     const problem = REFUSALS[code] ?? 'webmail.compose.error.failed';

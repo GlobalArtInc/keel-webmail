@@ -85,7 +85,7 @@ export class MailApi {
   }
 
   async events(signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
-    const response = await this.send('api/events', { signal });
+    const response = await this.ask('api/events', { signal });
     if (response.body === null) {
       throw new ApiError('internal');
     }
@@ -100,7 +100,7 @@ export class MailApi {
     return this.read<Quote>(address);
   }
 
-  async sendLetter(box: string, letter: Send): Promise<Sent> {
+  async send(box: string, letter: Send): Promise<Sent> {
     const response = await this.post(`${mailbox(box)}/send`, letter);
     return answerOf<Sent>(response);
   }
@@ -118,7 +118,7 @@ export class MailApi {
     signal: AbortSignal,
   ): Promise<Upload> {
     const query = new URLSearchParams({ from: String(from) });
-    const response = await this.send(`${uploadOf(box, upload)}?${query}`, {
+    const response = await this.ask(`${uploadOf(box, upload)}?${query}`, {
       method: 'POST',
       headers: { 'X-Keel-Mail': '1', 'Content-Type': 'application/octet-stream' },
       body: piece,
@@ -148,7 +148,7 @@ export class MailApi {
   }
 
   private async read<T>(path: string): Promise<T> {
-    const response = await this.send(path, { signal: AbortSignal.timeout(ANSWER_WITHIN) });
+    const response = await this.ask(path, { signal: AbortSignal.timeout(ANSWER_WITHIN) });
     return answerOf<T>(response);
   }
 
@@ -157,7 +157,7 @@ export class MailApi {
     if (body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
-    return this.send(path, {
+    return this.ask(path, {
       method: 'POST',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -165,7 +165,7 @@ export class MailApi {
     });
   }
 
-  private async send(path: string, init: RequestInit): Promise<Response> {
+  private async ask(path: string, init: RequestInit): Promise<Response> {
     let response: Response;
     try {
       response = await fetch(path, init);

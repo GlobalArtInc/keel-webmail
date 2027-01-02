@@ -231,6 +231,23 @@ test('removes a file on the server and loads a lost one again', async ({ page, m
   expect(second).toEqual({ ...first, uploads: ['upload-3'] });
 });
 
+test('takes twenty files at most, and sends those it took', async ({ page, mail }) => {
+  await started(page, mail);
+  const files = Array.from({ length: 21 }, (_, index) => ({
+    name: `${index}.txt`,
+    mimeType: 'text/plain',
+    buffer: Buffer.from('a'),
+  }));
+  await attach(page, ...files);
+  await expect(page.getByTestId('compose-excess')).toHaveText(
+    'webmail.compose.error.too_many_files',
+  );
+  await expect(sendButton(page)).toBeEnabled();
+  await sendButton(page).click();
+  await expect(composeWindow(page)).toHaveCount(0);
+  expect(mail.sends()[0].uploads).toHaveLength(20);
+});
+
 test('asks again with the same number while the letter is on its way', async ({ page, mail }) => {
   mail.sendAnswers.push('sending', 'sending', 'sent');
   await started(page, mail);
