@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::io::{self, Read};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -35,6 +36,20 @@ pub(super) fn fits(html: &str, until: Instant) -> bool {
         rest = after;
     }
     parser.finish()
+}
+
+pub(super) struct Timed<'a> {
+    pub(super) rest: &'a [u8],
+    pub(super) until: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, room: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.rest.read(room)
+    }
 }
 
 struct Node {

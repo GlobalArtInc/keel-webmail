@@ -7,7 +7,7 @@ use std::time::Instant;
 use ammonia::{Builder, UrlRelative};
 use percent_encoding::percent_decode_str;
 
-use super::links::{target, with_real_addresses};
+use super::links::{REAL, target, with_real_addresses};
 use super::{limits, style};
 
 const TAGS: [&str; 66] = [
@@ -88,6 +88,7 @@ const MORE_GONE: [&str; 1] = ["video"];
 const EVERYWHERE: [&str; 8] = [
     "align", "dir", "height", "lang", "style", "title", "valign", "width",
 ];
+const CELL: [&str; 4] = ["bgcolor", "colspan", "nowrap", "rowspan"];
 const NUMBERS: [&str; 11] = [
     "border",
     "cellpadding",
@@ -101,7 +102,6 @@ const NUMBERS: [&str; 11] = [
     "value",
     "width",
 ];
-const REAL: &str = "real";
 
 pub(super) struct Cleaned {
     pub(super) html: String,
@@ -148,27 +148,32 @@ impl Seen {
 }
 
 pub(super) fn cleaned(html: &str, pictures: Pictures, until: Instant) -> Option<Cleaned> {
-    if !limits::fits(html, until) {
-        return None;
-    }
     let seen = Arc::new(Seen {
         pictures,
         ..Seen::default()
     });
     let own = seen.clone();
-    let first = rules(move |address| own.named(address));
-    let first = first.clean(html).to_string();
-    let noted = with_real_addresses(&first, REAL);
+    let first = passed(&rules(move |address| own.named(address)), html, until)?;
+    let noted = with_real_addresses(&first, until)?;
     let own = seen.clone();
     let mut last = rules(move |address| own.placed(address));
     last.allowed_classes(HashMap::from([("span", HashSet::from([REAL]))]));
-    let html = last.clean(&noted).to_string();
+    let html = passed(&last, &noted, until)?;
     let pictures = seen.used.lock().ok()?.clone();
     Some(Cleaned {
         html,
         has_remote_pictures: seen.is_remote.load(Ordering::Relaxed),
         pictures,
     })
+}
+
+fn passed(rules: &Builder<'_>, html: &str, until: Instant) -> Option<String> {
+    if !limits::fits(html, until) {
+        return None;
+    }
+    let rest = html.as_bytes();
+    let cleaned = rules.clean_from_reader(limits::Timed { rest, until });
+    cleaned.ok().map(|cleaned| cleaned.to_string())
 }
 
 fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Builder<'static> {
@@ -188,10 +193,14 @@ fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Bu
             ("ol", HashSet::from(["start", "type"])),
             (
                 "table",
-                HashSet::from(["border", "cellpadding", "cellspacing"]),
+                HashSet::from(["bgcolor", "border", "cellpadding", "cellspacing"]),
             ),
-            ("td", HashSet::from(["colspan", "nowrap", "rowspan"])),
-            ("th", HashSet::from(["colspan", "nowrap", "rowspan"])),
+            ("tbody", HashSet::from(["bgcolor"])),
+            ("td", HashSet::from(CELL)),
+            ("tfoot", HashSet::from(["bgcolor"])),
+            ("th", HashSet::from(CELL)),
+            ("thead", HashSet::from(["bgcolor"])),
+            ("tr", HashSet::from(["bgcolor"])),
             ("ul", HashSet::from(["type"])),
         ]))
         .set_tag_attribute_value("a", "target", "_blank")
@@ -206,6 +215,10 @@ fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Bu
             ("img", "height") | (_, "width") => is_measure(value).then_some(Cow::Borrowed(value)),
             (_, "height") => None,
             (_, "style") => style::kept(value).map(Cow::Owned),
+            (_, "bgcolor") => {
+                let value = value.trim();
+                style::is_color_of_an_attribute(value).then_some(Cow::Borrowed(value))
+            }
             (_, name) if NUMBERS.contains(&name) => {
                 is_measure(value).then_some(Cow::Borrowed(value))
             }
@@ -278,11 +291,21 @@ pub(crate) mod checking {
                     ("a", "target") => assert_eq!(value, "_blank"),
                     ("a", "rel") => assert_eq!(value, "noopener noreferrer nofollow"),
                     ("img", "src") => assert!(value.starts_with(prefix), "a picture"),
+                    (_, "bgcolor") => {
+                        assert!(style::is_color_of_an_attribute(value), "a color");
+                    }
                     ("span", "class") => assert!(["", REAL].contains(&value)),
                     (_, "style") => {
                         assert!(!value.contains(['\\', '@', '{', '}', '<', '*']), "a style");
                         let value = value.to_ascii_lowercase();
-                        for word in ["url", "position", "background", "expression", "var("] {
+                        for word in [
+                            "url",
+                            "position",
+                            "background",
+                            "font",
+                            "expression",
+                            "var(",
+                        ] {
                             let is_call = value.contains(&format!("{word}("));
                             assert!(!is_call && !value.contains(&format!("{word}:")), "{word}");
                         }
@@ -321,7 +344,7 @@ mod tests {
     #[test]
     fn what_a_letter_looks_like_is_kept() {
         let html = "<table width=\"600\" cellpadding=\"0\"><tbody><tr><td align=\"center\" \
-                    style=\"color:red\"><b>Hi</b><br>there</td></tr></tbody></table>";
+                    style=\"background-color:#102030;color:white\" bgcolor=\"#102030\"><b>Hi</b><br>there</td></tr></tbody></table>";
         assert_eq!(whole(html).html, html);
     }
 
@@ -351,6 +374,10 @@ mod tests {
             ("<audio src=https://evil.example></audio>a", "a"),
             (
                 "<table background=https://evil.example bgcolor=red></table>",
+                "<table bgcolor=\"red\"></table>",
+            ),
+            (
+                "<table bgcolor='url(https://evil.example)'></table>",
                 "<table></table>",
             ),
             ("<img srcset='https://evil.example 2x'>", "<img>"),
@@ -451,7 +478,25 @@ mod tests {
 
     #[test]
     fn a_letter_over_the_limits_is_not_cleaned() {
-        let until = Instant::now() + Duration::from_secs(60);
-        assert!(cleaned(&"<div>".repeat(300), Pictures::new(), until).is_none());
+        let fonts: String = (0..150).map(|at| format!("<font size={at}>")).collect();
+        let paragraphs = "<p>x</p>".repeat(9000);
+        for sent in [
+            "<div>".repeat(300),
+            format!("<p><marquee>{fonts}{paragraphs}"),
+        ] {
+            let until = Instant::now() + Duration::from_secs(60);
+            assert!(cleaned(&sent, Pictures::new(), until).is_none());
+        }
+        let late = cleaned("<p>a</p>", Pictures::new(), Instant::now());
+        assert!(late.is_none());
+    }
+
+    #[test]
+    fn a_link_with_a_long_address_and_a_long_text_does_not_take_long() {
+        let (address, text) = ("%00".repeat(170_000), "a@b.cc ".repeat(70_000));
+        let start = Instant::now();
+        let cleaned = whole(&format!("<a href=\"mailto:a@b.cc{address}\">{text}</a>"));
+        assert!(cleaned.html.ends_with("<span class=\"real\">a@b.cc</span>"));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

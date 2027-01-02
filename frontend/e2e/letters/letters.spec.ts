@@ -151,7 +151,14 @@ test('the address a link hides stands next to it', async ({ page, answered }) =>
   await open(page, answered);
   const text = await look(page, (opened) => opened.body.innerText);
   expect(text.replace(/\s+/g, ' ')).toContain('https://bank.example/login');
-  expect(await look(page, (opened) => opened.querySelector('.real')?.textContent)).toBe(
-    'evil.example',
+  const notes = await look(page, (opened) =>
+    [...opened.querySelectorAll('.real')].map((note) => {
+      const { direction, unicodeBidi, fontSize } = getComputedStyle(note);
+      return `${note.textContent} ${direction} ${unicodeBidi} ${fontSize}`;
+    }),
   );
+  expect(notes).toEqual([
+    ...Array<string>(4).fill('evil.example ltr isolate-override 12px'),
+    'moc.knab.evil.example ltr isolate-override 12px',
+  ]);
 });

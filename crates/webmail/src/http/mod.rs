@@ -25,6 +25,7 @@ use axum::{Json, Router};
 use tokio::time::sleep_until;
 
 use crate::address::Address;
+use crate::body::Turns;
 use crate::browsers::{Browser, Browsers, mark};
 use crate::checks::Checks;
 use crate::config::BasePath;
@@ -52,6 +53,7 @@ pub(crate) struct App {
     browsers: Arc<Browsers>,
     guard: Arc<Guard>,
     watches: Arc<Watches>,
+    turns: Turns,
 }
 
 impl App {
@@ -72,6 +74,7 @@ impl App {
             browsers,
             guard,
             watches,
+            turns: Turns::new(),
         }
     }
 

@@ -3,32 +3,60 @@ mod limits;
 mod links;
 mod plain;
 mod style;
+mod visible;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mail_parser::html_to_text;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 pub(crate) use clean::{Picture, Pictures};
 
+use crate::secret::Digest;
+use crate::shares::Shares;
 use crate::source::{TextPart, whole_text};
 
+const TURN_WITHIN: Duration = Duration::from_secs(2);
 const WITHIN: Duration = Duration::from_secs(2);
-const MEASURED_WITHIN: Duration = Duration::from_millis(500);
+const READ_WITHIN: Duration = Duration::from_secs(1);
 const AT_ONCE: usize = 4;
+const PER_MAILBOX: usize = 1;
 const STYLE: &str = "\
 body{margin:16px;font:14px/1.5 system-ui,sans-serif;color:#1b1b1f;background:#fff;\
 overflow-wrap:anywhere}\
 img,table{max-width:100%}\
 pre,.text{white-space:pre-wrap}\
-.real{all:initial;margin:0 4px;padding:0 5px;border-radius:4px;\
+.real{all:initial;direction:ltr;unicode-bidi:isolate-override;margin:0 4px;padding:0 5px;border-radius:4px;\
 font:12px/1.5 system-ui,sans-serif;color:#7a3e00;background:#fff0d6;overflow-wrap:anywhere}";
 
-static TURNS: Semaphore = Semaphore::const_new(AT_ONCE);
+pub(crate) struct Turns {
+    all: Arc<Semaphore>,
+    own: Shares,
+}
+
+type Turn = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl Turns {
+    pub(crate) fn new() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(AT_ONCE)),
+            own: Shares::new(PER_MAILBOX),
+        }
+    }
+
+    async fn take(&self, mailbox: Digest) -> Option<Turn> {
+        let turn = async {
+            let own = self.own.take(mailbox).await?;
+            let one = self.all.clone().acquire_owned().await.ok()?;
+            Some((own, one))
+        };
+        timeout(TURN_WITHIN, turn).await.ok().flatten()
+    }
+}
 
 pub(crate) struct Coded {
     pub(crate) bytes: Vec<u8>,
@@ -61,7 +89,12 @@ impl Body {
     }
 }
 
-pub(crate) async fn body(coded: Coded, pictures: Pictures) -> Option<Body> {
+pub(crate) async fn body(
+    turns: &Turns,
+    mailbox: Digest,
+    coded: Coded,
+    pictures: Pictures,
+) -> Option<Body> {
     let written = spawn_blocking(move || {
         let (text, is_cut) = whole_text(&coded.bytes, &coded.part);
         Written {
@@ -70,29 +103,24 @@ pub(crate) async fn body(coded: Coded, pictures: Pictures) -> Option<Body> {
             is_cut: is_cut || coded.is_cut,
         }
     });
-    shown(written.await.ok()?, pictures).await
+    shown(turns, mailbox, written.await.ok()?, pictures).await
 }
 
-async fn shown(written: Written, pictures: Pictures) -> Option<Body> {
+async fn shown(
+    turns: &Turns,
+    mailbox: Digest,
+    written: Written,
+    pictures: Pictures,
+) -> Option<Body> {
     let written = Arc::new(written);
     if written.is_html && !written.is_cut {
-        let (own, turn) = (written.clone(), TURNS.acquire().await.ok()?);
-        let work = spawn_blocking(move || {
-            let _turn = turn;
-            clean::cleaned(&own.text, pictures, Instant::now() + MEASURED_WITHIN)
-        });
-        match timeout(WITHIN, work).await {
-            Ok(Ok(Some(cleaned))) => {
-                return Some(Body {
-                    page: page(&cleaned.html),
-                    has_remote_pictures: cleaned.has_remote_pictures,
-                    is_reduced: false,
-                    pictures: cleaned.pictures,
-                });
+        match turns.take(mailbox).await {
+            Some(turn) => {
+                if let Some(body) = cleaned(turn, written.clone(), pictures).await {
+                    return Some(body);
+                }
             }
-            Ok(Ok(None)) => tracing::debug!("a letter over the limits is shown as text"),
-            Ok(Err(_)) => tracing::error!("a fault while a letter was cleaned"),
-            Err(_) => tracing::warn!("a letter took too long to clean"),
+            None => tracing::warn!("a letter waited too long for its turn to be cleaned"),
         }
     }
     let work = spawn_blocking(move || {
@@ -110,6 +138,27 @@ async fn shown(written: Written, pictures: Pictures) -> Option<Body> {
     work.await.ok()
 }
 
+async fn cleaned(turn: Turn, written: Arc<Written>, pictures: Pictures) -> Option<Body> {
+    let work = spawn_blocking(move || {
+        let _turn = turn;
+        clean::cleaned(&written.text, pictures, Instant::now() + READ_WITHIN)
+    });
+    match timeout(WITHIN, work).await {
+        Ok(Ok(Some(cleaned))) => {
+            return Some(Body {
+                page: page(&cleaned.html),
+                has_remote_pictures: cleaned.has_remote_pictures,
+                is_reduced: false,
+                pictures: cleaned.pictures,
+            });
+        }
+        Ok(Ok(None)) => tracing::debug!("a letter over the limits is shown as text"),
+        Ok(Err(_)) => tracing::error!("a fault while a letter was cleaned"),
+        Err(_) => tracing::warn!("a letter took too long to clean"),
+    }
+    None
+}
+
 #[cfg(fuzzing)]
 pub(crate) fn assert_cleans(html: &str) {
     const ADDRESS: &str = "part?part=2";
@@ -118,7 +167,7 @@ pub(crate) fn assert_cleans(html: &str) {
         address: ADDRESS.to_owned(),
     };
     let pictures = Pictures::from([("a".to_owned(), picture)]);
-    let until = Instant::now() + MEASURED_WITHIN;
+    let until = Instant::now() + READ_WITHIN;
     if let Some(cleaned) = clean::cleaned(html, pictures, until) {
         clean::checking::assert_is_harmless(&cleaned.html, ADDRESS);
     }
@@ -137,6 +186,18 @@ fn page(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::Address;
+
+    fn mailbox(name: &str) -> Digest {
+        Address::parse(&format!("{name}@example.org"))
+            .unwrap()
+            .digest()
+    }
+
+    async fn opened(written: Written) -> Body {
+        let body = shown(&Turns::new(), mailbox("anna"), written, Pictures::new());
+        body.await.unwrap()
+    }
 
     fn html(text: String) -> Written {
         Written {
@@ -149,14 +210,14 @@ mod tests {
     #[tokio::test]
     async fn html_is_cleaned_and_text_is_escaped() {
         let sent = "<p>a</p><script>b</script>";
-        let body = shown(html(sent.to_owned()), Pictures::new()).await.unwrap();
+        let body = opened(html(sent.to_owned())).await;
         assert!(body.page.ends_with("<body><p>a</p></body></html>"));
         assert!(!body.is_reduced);
         let written = Written {
             is_html: false,
             ..html(sent.to_owned())
         };
-        let body = shown(written, Pictures::new()).await.unwrap();
+        let body = opened(written).await;
         assert!(body.page.contains("&lt;script&gt;b&lt;/script&gt;"));
         assert!(!body.is_reduced);
     }
@@ -172,10 +233,33 @@ mod tests {
             ..html("<p>deep".to_owned())
         };
         for written in [html(deep), cut] {
-            let body = shown(written, Pictures::new()).await.unwrap();
+            let body = opened(written).await;
             assert!(body.is_reduced);
             assert!(body.page.contains("deep") && !body.page.contains("<b>"));
             assert!(!body.page.contains("<img"));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_letter_waits_for_its_turn_only_so_long_and_then_comes_as_text() {
+        let turns = Turns::new();
+        let (anna, boris) = (mailbox("anna"), mailbox("boris"));
+        let _held = turns.take(anna).await.unwrap();
+        let letter = || html("<p>a <b>b</b></p>".to_owned());
+        let body = shown(&turns, anna, letter(), Pictures::new()).await;
+        let body = body.unwrap();
+        assert!(
+            body.is_reduced && body.page.contains("a b"),
+            "{}",
+            body.page
+        );
+        let other = shown(&turns, boris, letter(), Pictures::new()).await;
+        assert!(other.unwrap().page.contains("<b>b</b>"));
+        let mut all = Vec::new();
+        for name in ["boris", "clara", "daniel"] {
+            all.push(turns.take(mailbox(name)).await.unwrap());
+        }
+        let last = shown(&turns, mailbox("emma"), letter(), Pictures::new()).await;
+        assert!(last.unwrap().is_reduced);
     }
 }

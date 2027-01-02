@@ -1,4 +1,4 @@
-use super::links::{escaped, target};
+use super::links::{escaped, note, target};
 
 const LINKS_MAX: usize = 5000;
 const ADDRESS_MAX: usize = 2048;
@@ -21,6 +21,7 @@ pub(super) fn marked_up(text: &str) -> String {
                 out.push_str("\">");
                 out.push_str(&escaped(address));
                 out.push_str("</a>");
+                out.extend(note(address, &url));
                 rest = &rest[at + address.len()..];
                 from = 0;
                 links += 1;
@@ -87,6 +88,8 @@ mod tests {
         for sent in ["https://", "httpx://a", "javascript:http", "http", &long] {
             assert_eq!(inside(sent), sent);
         }
+        let other = inside("https://b\u{430}nk.example/a");
+        assert!(other.ends_with("</a><span class=\"real\">xn--bnk-6cd.example</span>"));
         let broken = "https://a\"onclick=alert(1)";
         assert!(inside(broken).ends_with("</a>&quot;onclick=alert(1)"));
     }

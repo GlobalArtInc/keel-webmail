@@ -86,7 +86,8 @@ async fn shown(
         part,
         is_cut,
     };
-    let body = shown_body(coded, pictures(&which, &opened.parts)).await;
+    let (mailbox, pictures) = (session.address.digest(), pictures(&which, &opened.parts));
+    let body = shown_body(&app.turns, mailbox, coded, pictures).await;
     Ok((opened, body.ok_or(Code::Internal)?))
 }
 

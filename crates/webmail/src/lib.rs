@@ -13,6 +13,7 @@ mod queue;
 mod secret;
 mod serve;
 mod session;
+mod shares;
 mod socket;
 mod source;
 mod store;
