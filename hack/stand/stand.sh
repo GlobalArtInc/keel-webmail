@@ -212,6 +212,7 @@ same "the process has a network namespace of its own" \
   "$([ "$(readlink "/proc/$PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] && echo yes)" yes
 same "nothing but a silent loopback is in it" \
   "$(nsenter --target "$PID" --net ip -br link | awk '{print $1, $2}')" "lo DOWN"
+same "letters can be cleaned in a process apart" "$(grep -c "no letter can be cleaned" "$JOURNAL")" 0
 same "the socket is closed to strangers" "$(stat -c %a "$SOCKET")" 660
 
 same "a wrong password is refused" "$(sign_in wrong anna@example.org nope) $(body wrong)" "401 $FAILED"
@@ -364,7 +365,7 @@ $(as_base64 application/pdf 'Content-Disposition: attachment; filename="../../re
 EML
 {
   printf 'Content-Type: text/html\n\n'
-  for _ in $(seq 2000); do printf '<div>'; done
+  perl -e 'print "<div>" x 200_000'
   printf "deep<img src=x onerror=alert('ran')>\n"
 } | letter_of deep
 letter_of charset <<'EML'
@@ -422,6 +423,31 @@ for hostile in /stand/letters/*.html; do
     "200 200 0"
 done
 same "pictures of the internet are told about" "$(field pictures .hasRemotePictures) $(field html .hasRemotePictures)" "true false"
+
+{
+  printf 'Content-Type: text/html\n\n<math><annotation-xml encoding="text/html"><section>'
+  perl -e 'print map { "<font a$_>" } 1 .. 150'
+  printf '</section>'
+  perl -e 'print "<nav>x</nav>\n" x 19_000'
+} | letter_of unfolding
+mailbox other@example.org "$RIGHT"
+doveadm save -u other@example.org -m INBOX <"$WORK/unfolding.eml"
+same "another reader signs in" "$(sign_in other other@example.org "$RIGHT")" 200
+theirs="folder=INBOX&uid=1&uidValidity=$(doveadm mailbox status -u other@example.org uidvalidity INBOX | sed 's/.*uidvalidity=//')"
+ask unfolding "m/$box/letter/body?$(about_letter unfolding)" "$reader" >"$WORK/unfolding.status" &
+one_of_two=$!
+ask unfolding_too "m/$(field other .box)/letter/body?$theirs" "$(jar other)" >"$WORK/unfolding_too.status" &
+wait "$one_of_two" "$!"
+echo "     they took: $(cat "$WORK/unfolding.time") and $(cat "$WORK/unfolding_too.time")"
+same "two letters that unfold in two mailboxes at once are shown as text" \
+  "$(cat "$WORK/unfolding.status") $(cat "$WORK/unfolding_too.status") $(
+    cat "$WORK"/unfolding{,_too}.body | grep -oE '<(nav|font|div class="text")' | sort | uniq -c | xargs)" \
+  '200 200 2 <div class=text'
+same "the process goes on and nothing is left of theirs" \
+  "$(kill -0 "$PID" && echo on) $(pgrep -c -P "$PID" || true)" "on 0"
+same "the next letter is cleaned" "$(open_letter html) $(field html .isReduced)" "200 200 false"
+same "the other reader signs out" "$(change out sign-out "$(jar other)")" 204
+
 same "opening a letter does not mark it" "$(held Bodies seen)" ""
 same "the process did not keep the letters in memory" \
   "$(awk '/VmHWM/ { print ($2 < 150000) ? "small" : "large: " $2 }' "/proc/$PID/status")" small
