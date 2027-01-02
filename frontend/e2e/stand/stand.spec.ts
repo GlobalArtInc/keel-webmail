@@ -117,6 +117,21 @@ test('a letter with a file is sent, forwarded and answered on the real server', 
   await typed(page, subject);
   await attach(page, SHEET);
   await send(page);
+  test.setTimeout(120_000);
+  const within = (ms: number) =>
+    row(page, subject)
+      .waitFor({ timeout: ms })
+      .then(
+        () => true,
+        () => false,
+      );
+  const inside = (...asked: string[]) =>
+    execFileSync('docker', ['exec', CONTAINER, ...asked]).toString();
+  console.log('DIAG listed by itself within 45 s:', await within(45_000));
+  console.log('DIAG postfix:', inside('tail', '-n', '20', '/var/log/postfix.log'));
+  console.log('DIAG files:', inside('find', `/var/vmail/${READER}/Maildir/new`, `/var/vmail/${READER}/Maildir/cur`));
+  console.log('DIAG search:', inside('doveadm', 'search', '-u', READER, 'mailbox', 'INBOX', 'header', 'Subject', subject));
+  console.log('DIAG listed after doveadm looked:', await within(10_000));
   await expect(row(page, subject)).toHaveCount(1);
   await expectTheSheet(page, subject);
 
