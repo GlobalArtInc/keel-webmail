@@ -16,6 +16,7 @@ use crate::config::{Config, Level, Log, LogFormat};
 use crate::connections::Connections;
 use crate::guard::Guard;
 use crate::http::{App, listen, router};
+use crate::page::has_page;
 use crate::session::{Sessions, system_clock};
 use crate::socket;
 use crate::source::Imap;
@@ -89,6 +90,9 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
             program = %cleaner.program.display(),
             "no letter can be cleaned, so each is shown as text",
         );
+    }
+    if !has_page() {
+        tracing::error!("the program was built without the page, so only the API answers");
     }
     let guard = Guard::new(&config.limits);
     let source = Arc::new(Imap::new(config.imap_socket));

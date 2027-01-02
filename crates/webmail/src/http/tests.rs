@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -290,6 +291,23 @@ impl Source for Door {
     }
 }
 
+const INDEX: &[u8] = b"<!doctype html><mail-root></mail-root>";
+
+fn page(name: &str) -> Option<Cow<'static, [u8]>> {
+    let bytes: &[u8] = match name {
+        "index.html" => INDEX,
+        "main-4GOZ7ABC.js" => b"let plain;",
+        "main-4GOZ7ABC.js.br" => b"packed",
+        "media/plex-QWERTY23.woff2" => b"font",
+        "words/ru.json" => b"{}",
+        "mark.svg" => b"<svg/>",
+        "a.bin" => b"bytes",
+        ".gitignore" => b"*",
+        _ => return None,
+    };
+    Some(Cow::Borrowed(bytes))
+}
+
 struct Site {
     _home: tempfile::TempDir,
     time: Arc<AtomicU64>,
@@ -343,7 +361,7 @@ impl Site {
         let sessions = Arc::new(sessions.unwrap());
         let checks = Arc::new(Checks::new(connections.clone(), Duration::from_secs(30)));
         let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
-        let app = App::new(
+        let mut app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
             Turns::new(Cleaner::inside()),
             checks,
@@ -352,6 +370,7 @@ impl Site {
             Guard::new(&Limits::default()),
             Arc::new(watches),
         );
+        app.files = page;
         Self {
             _home: home,
             time,
@@ -474,12 +493,7 @@ async fn under_a_path_of_the_panel_the_routes_keep_to_it_and_the_cookie_to_the_h
     assert!(!cookies.iter().any(|cookie| cookie.contains("Domain")));
     let jar = format!("__Host-keel_session=panel; {}", answer.jar());
     assert_eq!(site.me(&jar).await.status, 200);
-    for path in [
-        "/api/me",
-        "/webmail",
-        "/webmail/api/none",
-        "/webmailer/api/me",
-    ] {
+    for path in ["/api/me", "/webmail/api/none", "/webmailer/api/me"] {
         let request = site.request("GET", "").uri(path).header("cookie", &jar);
         let answer = site.send(request.body(Body::empty()).unwrap()).await;
         assert_eq!(answer.code(), (404, "not_found"), "{path}");
@@ -1321,4 +1335,109 @@ async fn a_question_about_one_letter_is_checked_before_it_is_asked() {
         }
         assert_eq!(ask(&about(5)).await.code(), (404, "not_found"), "{way}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_without_its_closing_slash_leads_to_the_page() {
+    for base in ["/webmail", "/a/b"] {
+        let site = Site::new(base, "panel.example.org:1500");
+        let moved = site.get("", "").await;
+        assert_eq!(moved.status, 307);
+        assert_eq!(moved.headers["location"], format!("{base}/"));
+        let index = site.get("/", "").await;
+        assert_eq!((index.status, index.bytes.as_slice()), (200, INDEX));
+    }
+    let index = Site::own().get("/", "").await;
+    assert_eq!((index.status, index.bytes.as_slice()), (200, INDEX));
+    assert!(!index.headers.contains_key("location"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_keeps_the_policy_of_the_client_and_is_never_framed() {
+    let site = Site::panel();
+    let api = site.me("").await;
+    for path in ["/", "/index.html", "/main-4GOZ7ABC.js", "/words/ru.json"] {
+        let answer = site.get(path, "").await;
+        assert_eq!(answer.status, 200, "{path}");
+        let policy = &answer.headers[CONTENT_SECURITY_POLICY];
+        assert_eq!(policy, &api.headers[CONTENT_SECURITY_POLICY], "{path}");
+        let policy = policy.to_str().unwrap();
+        assert!(policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe"));
+        assert_eq!(answer.headers["x-frame-options"], "DENY", "{path}");
+        assert_eq!(answer.headers["x-content-type-options"], "nosniff");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_has_its_type_and_lasts_when_its_name_has_a_hash() {
+    let site = Site::panel();
+    let lasting = "public, max-age=31536000, immutable";
+    for (path, kind, cache) in [
+        ("/", "text/html; charset=utf-8", "no-store"),
+        (
+            "/main-4GOZ7ABC.js",
+            "text/javascript; charset=utf-8",
+            lasting,
+        ),
+        ("/media/plex-QWERTY23.woff2", "font/woff2", lasting),
+        ("/words/ru.json", "application/json", "no-store"),
+        ("/mark.svg", "image/svg+xml", "no-store"),
+        ("/a.bin", "application/octet-stream", "no-store"),
+    ] {
+        let answer = site.get(path, "").await;
+        assert_eq!(answer.headers["content-type"], kind, "{path}");
+        assert_eq!(answer.headers["cache-control"], cache, "{path}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_packed_file_is_sent_only_to_a_browser_that_takes_it() {
+    let site = Site::panel();
+    let plain = site.get("/main-4GOZ7ABC.js", "").await;
+    assert_eq!(plain.bytes, b"let plain;");
+    assert_eq!(plain.headers["vary"], "Accept-Encoding");
+    assert!(!plain.headers.contains_key("content-encoding"));
+    for (method, body) in [("GET", &b"packed"[..]), ("HEAD", b"")] {
+        let request = site.request(method, "/main-4GOZ7ABC.js");
+        let request = request.header("accept-encoding", "gzip, br");
+        let packed = site.send(request.body(Body::empty()).unwrap()).await;
+        assert_eq!((packed.status, packed.bytes.as_slice()), (200, body));
+        assert_eq!(packed.headers["content-encoding"], "br");
+        assert_eq!(packed.headers["vary"], "Accept-Encoding");
+        assert_eq!(packed.headers["content-length"], "6");
+        assert_eq!(
+            packed.headers["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+    }
+    let request = site.request("GET", "/").header("accept-encoding", "br");
+    let index = site.send(request.body(Body::empty()).unwrap()).await;
+    assert_eq!(index.bytes, INDEX);
+    assert!(!index.headers.contains_key("vary"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_not_of_the_page_is_not_found() {
+    let site = Site::panel();
+    for path in [
+        "/none",
+        "/inbox/",
+        "/media",
+        "/.gitignore",
+        "/main-4GOZ7ABC.js.br",
+        "//index.html",
+        "/../index.html",
+        "/index%2Ehtml",
+    ] {
+        let answer = site.get(path, "").await;
+        assert_eq!(answer.code(), (404, "not_found"), "{path}");
+        assert_eq!(answer.headers["cache-control"], "no-store");
+    }
+    for path in ["", "/", "/mark.svg"] {
+        let answer = site.post(path, "").await;
+        assert_eq!(answer.code(), (404, "not_found"), "POST {path}");
+    }
+    let bare = Request::builder().uri("/webmail/");
+    let answer = site.send(bare.body(Body::empty()).unwrap()).await;
+    assert_eq!(answer.code(), (400, "bad_request"));
 }

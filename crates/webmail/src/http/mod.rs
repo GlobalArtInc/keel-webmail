@@ -5,6 +5,7 @@ mod fetching;
 mod listen;
 mod opening;
 mod reading;
+mod showing;
 mod visitor;
 pub(crate) mod wire;
 
@@ -31,6 +32,7 @@ use crate::checks::Checks;
 use crate::config::BasePath;
 use crate::connections::{Connections, Ticket};
 use crate::guard::{Guard, Subject};
+use crate::page::{Files, built_in};
 use crate::secret::Secret;
 use crate::session::{Session, Sessions};
 use crate::source::Refusal;
@@ -56,6 +58,7 @@ pub(crate) struct App {
     watches: Arc<Watches>,
     turns: Turns,
     downloads: Downloads,
+    files: Files,
 }
 
 impl App {
@@ -78,6 +81,7 @@ impl App {
             guard,
             watches,
             downloads: Downloads::new(),
+            files: built_in,
         }
     }
 
@@ -160,14 +164,10 @@ pub(crate) fn router(app: App) -> Router {
         Router::new().nest(shared.base.prefix(), api)
     };
     whole
-        .fallback(not_found)
+        .fallback(showing::page)
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .layer(from_fn_with_state(shared.clone(), admit))
         .with_state(shared)
-}
-
-async fn not_found() -> Failure {
-    Code::NotFound.into()
 }
 
 async fn wrong_method() -> Failure {

@@ -9,6 +9,7 @@ pub mod contracts;
 pub mod fuzzing;
 mod guard;
 mod http;
+mod page;
 mod queue;
 mod secret;
 mod serve;
@@ -24,4 +25,5 @@ const _: () = assert!((log::STATIC_MAX_LEVEL as usize) < (log::LevelFilter::Trac
 
 pub use body::{Cleaner, clean_letter};
 pub use config::{BasePath, Config, ConfigError, Level, Limits, Log, LogFormat};
+pub use page::has_page;
 pub use serve::{RunError, run, start_log};

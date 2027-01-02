@@ -16,5 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+idna_adapter = { workspace = true }
 keel-webmail = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

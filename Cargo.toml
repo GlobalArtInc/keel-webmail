@@ -31,6 +31,7 @@ log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug
 mail-parser = { version = "1.1.2", features = ["full_encoding"] }
 percent-encoding = "2"
 ring = "0.17"
+rust-embed = { version = "8", features = ["debug-embed"] }
 rustix = { version = "1", features = ["process"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
