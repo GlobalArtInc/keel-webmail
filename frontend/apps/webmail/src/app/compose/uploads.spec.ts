@@ -56,8 +56,12 @@ function queue(server: Server) {
 }
 
 describe('the upload of files', () => {
-  beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => undefined));
-  afterEach(() => jest.restoreAllMocks());
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
 
   it('sends pieces from where the server says it is', async () => {
     const server = new Server();

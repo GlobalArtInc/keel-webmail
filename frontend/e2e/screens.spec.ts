@@ -1,7 +1,17 @@
 import { expect, Page, TestInfo } from '@playwright/test';
 import { join } from 'node:path';
 import { ADDRESS } from './data';
-import { address, attach, enter, field, letterText, openLetter, test, write } from './fixtures';
+import {
+  address,
+  attach,
+  enter,
+  field,
+  isNarrow,
+  letterText,
+  openLetter,
+  test,
+  write,
+} from './fixtures';
 
 const GLAZE = 'Glaze samples for the hotel order';
 
@@ -82,7 +92,9 @@ for (const scheme of ['dark', 'light'] as const) {
       mail.dictionary = 'built';
       mail.holdLaterPieces();
       await enter(page, mail);
-      await openLetter(page, GLAZE);
+      if (!isNarrow(page)) {
+        await openLetter(page, GLAZE);
+      }
       await write(page);
       await picture(page, info, `compose-empty-${scheme}`);
 

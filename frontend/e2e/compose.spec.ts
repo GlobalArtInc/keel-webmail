@@ -48,6 +48,14 @@ async function signInAgain(page: Page): Promise<void> {
   await expect(page.getByTestId('letter-row').first()).toBeVisible();
 }
 
+async function endSession(page: Page, mail: FakeMail): Promise<void> {
+  mail.signedIn = false;
+  await expect(async () => {
+    mail.tell('INBOX');
+    await expect(page.getByTestId('session-ended')).toBeVisible({ timeout: 500 });
+  }).toPass();
+}
+
 async function elapseUntil(page: Page, shown: Locator): Promise<void> {
   await expect(async () => {
     await page.clock.runFor(16_000);
@@ -131,9 +139,9 @@ test('answers all without oneself, with the quote below the cursor', async ({ pa
     '\n\nwebmail.compose.quote_reply\n> Hi Anna,\n>\n> the tiles are ready.',
   );
   await expect(letterText(page)).toBeFocused();
-  expect(await letterText(page).evaluate((area: HTMLTextAreaElement) => area.selectionStart)).toBe(
-    0,
-  );
+  await expect
+    .poll(() => letterText(page).evaluate((area: HTMLTextAreaElement) => area.selectionStart))
+    .toBe(0);
   await expect(chips(page, 'to')).toHaveText([
     'Daniel Okafor <daniel@okafor.example.net>',
     'Priya Raman <priya@example.net>',
@@ -182,7 +190,7 @@ test('uploads by pieces from where the server is, over a cut connection', async 
   page,
   mail,
 }) => {
-  const buffer = Buffer.from({ length: PIECE + 5000 }, (_, index) => index % 251);
+  const buffer = Buffer.from(Uint8Array.from({ length: PIECE + 5000 }, (_, index) => index % 251));
   mail.pieceAnswers.push({ keep: 1000 }, 'cut');
   await started(page, mail);
   await attach(page, { name: 'tiles.bin', mimeType: '', buffer });
@@ -306,17 +314,12 @@ test('keeps the letter over the end of a session and repeats it after', async ({
 
 test('gives the letter back to the same mailbox and to no other', async ({ page, mail }) => {
   await started(page, mail);
-  mail.signedIn = false;
-  mail.tell('INBOX');
-  await expect(page.getByTestId('session-ended')).toBeVisible();
+  await endSession(page, mail);
   await signInAgain(page);
   await expect(field(page, 'subject')).toHaveValue('Plates');
   await expect(letterText(page)).toHaveValue('Yes to 120 plates.');
 
-  mail.signedIn = false;
-  await expect.poll(() => mail.streams.size).toBeGreaterThan(0);
-  mail.tell('INBOX');
-  await expect(page.getByTestId('session-ended')).toBeVisible();
+  await endSession(page, mail);
   mail.number = '200001';
   await signInAgain(page);
   await expect(composeWindow(page)).toHaveCount(0);
