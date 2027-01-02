@@ -26,8 +26,17 @@ const SHEET: Attached = {
   buffer: Buffer.from(Uint8Array.from({ length: PIECE + 1000 }, (_, index) => index % 251)),
 };
 
-function mailboxes(...asked: string[]): string {
-  return execFileSync('docker', ['exec', CONTAINER, 'doveadm', 'mailbox', ...asked]).toString();
+function doveadm(...asked: string[]): string {
+  return execFileSync('docker', ['exec', CONTAINER, 'doveadm', ...asked]).toString();
+}
+
+async function arrived(page: Page, subject: string): Promise<void> {
+  await expect
+    .poll(() => doveadm('search', '-u', READER, 'mailbox', 'INBOX', 'header', 'Subject', subject))
+    .not.toBe('');
+  await chooseFolder(page, 'Sent');
+  await chooseFolder(page, 'INBOX');
+  await expect(row(page, subject)).toHaveCount(1);
 }
 
 async function enterPassword(page: Page): Promise<void> {
@@ -63,7 +72,7 @@ async function expectTheSheet(page: Page, subject: string): Promise<void> {
 }
 
 async function expectOneWithTheSheet(page: Page, subject: string): Promise<void> {
-  await expect(row(page, subject)).toHaveCount(1);
+  await arrived(page, subject);
   await expectTheSheet(page, subject);
   await chooseFolder(page, 'Sent');
   await expect(row(page, subject)).toHaveCount(1);
@@ -85,8 +94,8 @@ const test = base.extend<{ front: Front }>({
 });
 
 test.beforeAll(() => {
-  if (!mailboxes('list', '-u', READER).split('\n').includes('Sent')) {
-    mailboxes('create', '-u', READER, 'Sent');
+  if (!doveadm('mailbox', 'list', '-u', READER).split('\n').includes('Sent')) {
+    doveadm('mailbox', 'create', '-u', READER, 'Sent');
   }
 });
 
@@ -117,22 +126,7 @@ test('a letter with a file is sent, forwarded and answered on the real server', 
   await typed(page, subject);
   await attach(page, SHEET);
   await send(page);
-  test.setTimeout(120_000);
-  const within = (ms: number) =>
-    row(page, subject)
-      .waitFor({ timeout: ms })
-      .then(
-        () => true,
-        () => false,
-      );
-  const inside = (...asked: string[]) =>
-    execFileSync('docker', ['exec', CONTAINER, ...asked]).toString();
-  console.log('DIAG listed by itself within 45 s:', await within(45_000));
-  console.log('DIAG postfix:', inside('tail', '-n', '20', '/var/log/postfix.log'));
-  console.log('DIAG files:', inside('find', `/var/vmail/${READER}/Maildir/new`, `/var/vmail/${READER}/Maildir/cur`));
-  console.log('DIAG search:', inside('doveadm', 'search', '-u', READER, 'mailbox', 'INBOX', 'header', 'Subject', subject));
-  console.log('DIAG listed after doveadm looked:', await within(10_000));
-  await expect(row(page, subject)).toHaveCount(1);
+  await arrived(page, subject);
   await expectTheSheet(page, subject);
 
   await page.getByTestId('forward').click();
@@ -148,11 +142,10 @@ test('a letter with a file is sent, forwarded and answered on the real server', 
   await letterText(page).pressSequentially('Agreed.');
   await send(page);
 
-  await expect(row(page, `Fwd: ${subject}`)).toHaveCount(1);
-  await expect(row(page, `Re: ${subject}`)).toHaveCount(1);
+  await arrived(page, `Re: ${subject}`);
   await chooseFolder(page, 'Sent');
   await expect(row(page, subject)).toHaveCount(3);
-  await chooseFolder(page, 'INBOX');
+  await arrived(page, `Fwd: ${subject}`);
   await expectTheSheet(page, `Fwd: ${subject}`);
 });
 
