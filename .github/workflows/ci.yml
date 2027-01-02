@@ -44,7 +44,7 @@ jobs:
           echo "$SHA256  $archive" | sha256sum --check --quiet
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
-          shellcheck hack/stand/*.sh
+          shellcheck hack/*.sh hack/stand/*.sh
 
       - name: Install the Rust toolchain
         run: rustup toolchain install
@@ -166,14 +166,23 @@ jobs:
       - name: Cache the build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Set up the frontend toolchain
+        uses: ./.github/actions/frontend-setup
+
+      - name: Build the page
+        working-directory: frontend
+        run: |
+          pnpm build
+          pnpm page
+
       - name: Build
         run: cargo build --locked -p keel-webmail-bin
 
+      - name: The check of a release passes
+        run: hack/smoke.sh target/debug/keel-webmail
+
       - name: Sign in, read and sign out against Dovecot of Debian 13
         run: hack/stand/run.sh target/debug/keel-webmail "$RUNNER_TEMP/letters"
-
-      - name: Set up the frontend toolchain
-        uses: ./.github/actions/frontend-setup
 
       - name: Install chromium
         working-directory: frontend
@@ -184,6 +193,21 @@ jobs:
         env:
           LETTERS: ${{ runner.temp }}/letters
         run: pnpm e2e:letters
+
+      - name: Open the stand for a browser
+        if: ${{ !cancelled() }}
+        run: hack/stand/open.sh target/debug/keel-webmail "$RUNNER_TEMP/open"
+
+      - name: A person signs in and reads a letter on the real server
+        if: ${{ !cancelled() }}
+        working-directory: frontend
+        env:
+          SOCKET: ${{ runner.temp }}/open/http.sock
+        run: pnpm e2e:stand
+
+      - name: The journal of the open stand
+        if: failure()
+        run: docker exec keel-webmail-open tail -n 50 /var/log/keel-webmail.log /var/log/dovecot.log
 
   client:
     name: client, lint, unit tests and build

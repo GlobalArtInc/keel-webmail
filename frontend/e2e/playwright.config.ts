@@ -4,7 +4,7 @@ const desktop = devices['Desktop Chrome'];
 
 export default defineConfig({
   testDir: '.',
-  testIgnore: 'letters/**',
+  testIgnore: ['letters/**', 'stand/**'],
   outputDir: 'test-results',
   forbidOnly: process.env['CI'] !== undefined,
   fullyParallel: true,
