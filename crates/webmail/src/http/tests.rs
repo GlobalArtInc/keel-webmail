@@ -43,6 +43,7 @@ struct Server {
     orders: Mutex<Vec<Order>>,
     is_full: Mutex<bool>,
     copies: Mutex<Vec<String>>,
+    cut_copy: Mutex<Option<bool>>,
     bell: Notify,
 }
 
@@ -273,6 +274,10 @@ impl Mailbox for Opened {
         self.still()?;
         if *self.server.is_full.lock().unwrap() {
             return Err(Refusal::unavailable("full"));
+        }
+        if let Some(is_cut_within) = self.server.cut_copy.lock().unwrap().take() {
+            *is_begun = is_cut_within;
+            return Err(Refusal::unavailable("cut"));
         }
         *is_begun = true;
         let hidden = String::from_utf8(hidden.to_vec()).unwrap();
@@ -1662,6 +1667,20 @@ async fn a_letter_whose_copy_is_refused_is_still_sent() {
     assert_eq!(state(&site.mail(&own, &jar, &letter).await), WITHOUT_COPY);
     assert_eq!(smtp.letters.lock().unwrap().len(), 1);
     assert!(site.server.copies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_is_tried_again_only_when_no_byte_of_it_was_sent() {
+    let (site, _smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let folders = format!("{own}/folders");
+    for (is_cut_within, wanted, count) in [(false, SENT, 1), (true, WITHOUT_COPY, 0)] {
+        assert_eq!(site.get(&folders, &jar).await.status, 200);
+        *site.server.cut_copy.lock().unwrap() = Some(is_cut_within);
+        assert_eq!(state(&site.mail(&own, &jar, &to_boris()).await), wanted);
+        let copies = std::mem::take(&mut *site.server.copies.lock().unwrap());
+        assert_eq!(copies.len(), count);
+    }
 }
 
 #[tokio::test]

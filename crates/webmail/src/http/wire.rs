@@ -385,8 +385,10 @@ pub(crate) enum Code {
     LetterRefused,
     LetterTooLarge,
     TryLater,
+    #[expect(dead_code, reason = "files are not taken yet")]
     NoRoom,
     UploadGone,
+    #[expect(dead_code, reason = "files are not taken yet")]
     OriginalGone,
     Internal,
 }
