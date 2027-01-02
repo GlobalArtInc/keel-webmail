@@ -9,6 +9,8 @@ use html5ever::{Attribute, ExpandedName, ParseOpts, QualName, local_name, ns, pa
 
 const NODES_MAX: usize = 20_000;
 const DEPTH_MAX: usize = 200;
+const ATTRIBUTES_MAX: usize = 4 * 1024 * 1024;
+const ATTRIBUTE: usize = 40;
 const STEP: usize = 256;
 const COPIES_OTHERS: &str = "selectedcontent";
 
@@ -16,7 +18,9 @@ pub(super) fn fits(html: &str, until: Instant) -> bool {
     let is_broken = Rc::new(Cell::new(false));
     let counter = Counter {
         nodes: RefCell::default(),
-        root: Node::new(QualName::new(None, ns!(), local_name!(""))),
+        root: Node::new(QualName::new(None, ns!(), local_name!("")), false),
+        spent: Cell::default(),
+        repeated: Cell::default(),
         is_broken: is_broken.clone(),
     };
     let context = QualName::new(None, ns!(html), local_name!("div"));
@@ -35,13 +39,15 @@ pub(super) fn fits(html: &str, until: Instant) -> bool {
 
 struct Node {
     name: QualName,
+    takes_html: bool,
     parent: RefCell<Option<Rc<Node>>>,
 }
 
 impl Node {
-    fn new(name: QualName) -> Rc<Self> {
+    fn new(name: QualName, takes_html: bool) -> Rc<Self> {
         Rc::new(Self {
             name,
+            takes_html,
             parent: RefCell::default(),
         })
     }
@@ -61,15 +67,30 @@ impl Node {
 struct Counter {
     nodes: RefCell<Vec<Rc<Node>>>,
     root: Rc<Node>,
+    spent: Cell<usize>,
+    repeated: Cell<usize>,
     is_broken: Rc<Cell<bool>>,
 }
 
+fn weight(attributes: &[Attribute]) -> usize {
+    let own = |one: &Attribute| ATTRIBUTE + one.name.local.len() + one.value.len();
+    attributes.iter().map(own).sum()
+}
+
 impl Counter {
-    fn add(&self, name: QualName) -> Rc<Node> {
+    fn charge(&self, weight: usize) {
+        let spent = self.spent.get().saturating_add(weight);
+        self.spent.set(spent);
+        if spent > ATTRIBUTES_MAX {
+            self.is_broken.set(true);
+        }
+    }
+
+    fn add(&self, name: QualName, takes_html: bool) -> Rc<Node> {
         if &*name.local == COPIES_OTHERS {
             self.is_broken.set(true);
         }
-        let node = Node::new(name);
+        let node = Node::new(name, takes_html);
         let mut nodes = self.nodes.borrow_mut();
         nodes.push(node.clone());
         if nodes.len() > NODES_MAX {
@@ -79,7 +100,7 @@ impl Counter {
     }
 
     fn add_unnamed(&self) -> Rc<Node> {
-        self.add(QualName::new(None, ns!(), local_name!("")))
+        self.add(QualName::new(None, ns!(), local_name!("")), false)
     }
 
     fn put(&self, child: NodeOrText<Rc<Node>>, parent: Option<Rc<Node>>) {
@@ -112,8 +133,14 @@ impl TreeSink for Counter {
         target.name.expanded()
     }
 
-    fn create_element(&self, name: QualName, _: Vec<Attribute>, _: ElementFlags) -> Rc<Node> {
-        self.add(name)
+    fn create_element(
+        &self,
+        name: QualName,
+        attributes: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Rc<Node> {
+        self.charge(weight(&attributes));
+        self.add(name, flags.mathml_annotation_xml_integration_point)
     }
 
     fn create_comment(&self, _: StrTendril) -> Rc<Node> {
@@ -155,7 +182,15 @@ impl TreeSink for Counter {
         self.put(child, parent);
     }
 
-    fn add_attrs_if_missing(&self, _: &Rc<Node>, _: Vec<Attribute>) {}
+    fn add_attrs_if_missing(&self, _: &Rc<Node>, attributes: Vec<Attribute>) {
+        let repeated = self.repeated.get() + weight(&attributes);
+        self.repeated.set(repeated);
+        self.charge(repeated);
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, target: &Rc<Node>) -> bool {
+        target.takes_html
+    }
 
     fn remove_from_parent(&self, target: &Rc<Node>) {
         target.parent.replace(None);
@@ -217,6 +252,33 @@ mod tests {
         assert!(!is_taken(&format!("{hidden}{}", "<p>x</p>".repeat(1000))));
         let copies = "<select><button><selectedcontent></button><option>x</select>";
         assert!(!is_taken(copies));
+    }
+
+    #[test]
+    fn html_inside_of_a_formula_is_read_as_html() {
+        let fonts: String = (0..150).map(|at| format!("<font a{at}>")).collect();
+        let rest = "<nav>x</nav>".repeat(19_000);
+        for encoding in ["text/html", "application/xhtml+xml"] {
+            let open = format!("<math><annotation-xml encoding=\"{encoding}\"><section>{fonts}");
+            assert!(!is_taken(&format!("{open}</section>{rest}")), "{encoding}");
+        }
+    }
+
+    #[test]
+    fn attributes_are_counted_where_they_are_kept_and_where_they_are_compared() {
+        let whole =
+            "<html lang=\"en\" xmlns:v=\"urn:schemas-microsoft-com:vml\"><body>a</body></html>";
+        assert!(is_taken(&whole.repeat(20)));
+        let repeated: String = (0..80_000).map(|at| format!("<html a{at}>")).collect();
+        assert!(!is_taken(&repeated));
+        let many: String = (0..3000).map(|at| format!(" a{at}")).collect();
+        assert!(!is_taken(&format!(
+            "<html{many}>{}",
+            "<html>".repeat(10_000)
+        )));
+        let long = format!("<p><b title=\"{}\"></p>", "a".repeat(100_000));
+        assert!(is_taken(&long));
+        assert!(!is_taken(&format!("{long}{}", "<p>x</p>".repeat(1000))));
     }
 
     #[test]
