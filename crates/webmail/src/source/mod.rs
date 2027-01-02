@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
+use crate::letter::Composed;
 use crate::secret::Secret;
 
 pub(crate) use folder::FolderName;
@@ -258,6 +259,15 @@ pub(crate) trait Mailbox: Send {
 
     async fn act(&mut self, order: &Order) -> Result<(), Refusal>;
 
+    async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal>;
+
+    async fn keep(
+        &mut self,
+        hidden: &[u8],
+        letter: &Composed,
+        is_begun: &mut bool,
+    ) -> Result<(), Refusal>;
+
     async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal>;
 
     async fn news(&mut self, tell: Tell<'_>) -> Refusal;
@@ -338,6 +348,14 @@ pub(crate) mod testing {
 
         async fn act(&mut self, _: &Order) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        async fn thread(&mut self, _: &Which) -> Result<Vec<u8>, Refusal> {
+            Err(Refusal::NoLetter)
+        }
+
+        async fn keep(&mut self, _: &[u8], _: &Composed, _: &mut bool) -> Result<(), Refusal> {
+            Err(Refusal::NoFolder)
         }
 
         async fn watch(&mut self, _: Tell<'_>) -> Result<(), Refusal> {
@@ -459,6 +477,19 @@ pub(crate) mod testing {
 
         async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
             self.counted.act(order).await
+        }
+
+        async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal> {
+            self.counted.thread(which).await
+        }
+
+        async fn keep(
+            &mut self,
+            hidden: &[u8],
+            letter: &Composed,
+            is_begun: &mut bool,
+        ) -> Result<(), Refusal> {
+            self.counted.keep(hidden, letter, is_begun).await
         }
 
         async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal> {

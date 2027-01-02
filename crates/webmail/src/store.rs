@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,14 @@ impl Record {
     }
 }
 
+pub(crate) fn closed_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(OWN_ONLY)
+        .create(dir)?;
+    fs::set_permissions(dir, Permissions::from_mode(OWN_ONLY))
+}
+
 pub(crate) struct Store {
     dir: PathBuf,
     changes: Mutex<()>,
@@ -57,11 +66,7 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn open(dir: PathBuf) -> io::Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(OWN_ONLY)
-            .create(&dir)?;
-        fs::set_permissions(&dir, Permissions::from_mode(OWN_ONLY))?;
+        closed_dir(&dir)?;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with(TEMPORARY) {
@@ -74,8 +79,12 @@ impl Store {
         })
     }
 
+    pub(crate) fn read(&self, name: &Digest) -> io::Result<Option<Record>> {
+        Record::read(&self.path(name))
+    }
+
     pub(crate) fn get(&self, name: &Digest) -> io::Result<Option<Record>> {
-        match Record::read(&self.path(name)) {
+        match self.read(name) {
             Err(error) if error.kind() == ErrorKind::InvalidData => {
                 tracing::warn!("a damaged record was passed over");
                 Ok(None)
@@ -94,6 +103,11 @@ impl Store {
         for (_, path) in others.iter().take(extra) {
             remove(path)?;
         }
+        self.write(name, record)
+    }
+
+    pub(crate) fn put(&self, name: &Digest, record: &Record) -> io::Result<()> {
+        let _held = self.hold();
         self.write(name, record)
     }
 
@@ -124,19 +138,37 @@ impl Store {
     }
 
     pub(crate) fn sweep(&self, now: u64) -> io::Result<usize> {
+        self.sweep_when(now, |_| Ok(true))
+    }
+
+    pub(crate) fn sweep_late(&self, now: u64, damaged_for: u64) -> io::Result<usize> {
+        self.sweep_when(now, |path| {
+            let written = fs::metadata(path)?.modified()?;
+            let written = written.duration_since(UNIX_EPOCH);
+            let written = written.map_err(io::Error::other)?.as_secs();
+            Ok(written.saturating_add(damaged_for) <= now)
+        })
+    }
+
+    fn sweep_when(
+        &self,
+        now: u64,
+        is_damaged_over: impl Fn(&Path) -> io::Result<bool>,
+    ) -> io::Result<usize> {
         let mut outcome = Ok(());
         let mut removed = 0;
         for path in self.paths()? {
             let _held = self.hold();
             let is_over = match Record::read(&path) {
-                Ok(Some(record)) => record.expires <= now,
-                Ok(None) => false,
-                Err(error) if error.kind() == ErrorKind::InvalidData => true,
-                Err(error) => {
-                    outcome = Err(error);
-                    false
-                }
+                Ok(Some(record)) => Ok(record.expires <= now),
+                Ok(None) => Ok(false),
+                Err(error) if error.kind() == ErrorKind::InvalidData => is_damaged_over(&path),
+                Err(error) => Err(error),
             };
+            let is_over = is_over.unwrap_or_else(|error| {
+                outcome = Err(error);
+                false
+            });
             if is_over {
                 match remove(&path) {
                     Ok(()) => removed += 1,

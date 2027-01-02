@@ -8,6 +8,10 @@
     },
     "box": {
       "type": "string"
+    },
+    "canSend": {
+      "type": "boolean",
+      "default": false
     }
   },
   "required": [

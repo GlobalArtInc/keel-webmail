@@ -6,7 +6,7 @@ use super::quote::quoted;
 use super::{Open, ROUNDS, Reply, not_understood};
 use crate::source::{Action, FolderName, Mark, Order, Refusal, Role};
 
-const LIST_ROLES: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE)";
+pub(super) const LIST_ROLES: &str = "LIST \"\" \"*\" RETURN (SPECIAL-USE)";
 
 fn names(marks: &[Mark]) -> String {
     let names = marks.iter().map(|mark| match mark {
@@ -81,15 +81,19 @@ impl Open {
         Err(Refusal::unavailable("letters went while they were moved"))
     }
 
-    async fn trash_for(&mut self, folder: &FolderName) -> Result<FolderName, Refusal> {
+    pub(super) async fn folders_for(&mut self, role: Role) -> Result<Vec<FolderName>, Refusal> {
         let mut listing = Listing::default();
         self.ask(LIST_ROLES, |line, response| listing.take(line, response))
             .await?;
         let folders = listing.folders().into_iter();
-        let mut trash: Vec<_> = folders
-            .filter(|one| one.role == Some(Role::Trash) && one.can_open)
-            .filter_map(|one| FolderName::parse(&one.folder))
-            .collect();
+        let own = folders
+            .filter(|one| one.role == Some(role) && one.can_open)
+            .filter_map(|one| FolderName::parse(&one.folder));
+        Ok(own.collect())
+    }
+
+    async fn trash_for(&mut self, folder: &FolderName) -> Result<FolderName, Refusal> {
+        let mut trash = self.folders_for(Role::Trash).await?;
         match trash.iter().position(|one| one == folder) {
             Some(at) => Ok(trash.swap_remove(at)),
             None => trash.into_iter().next().ok_or(Refusal::NoTrash),

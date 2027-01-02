@@ -20,7 +20,9 @@ encodify = { workspace = true }
 futures-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+idna = { workspace = true }
 log = { workspace = true }
+mail-builder = { workspace = true }
 mail-parser = { workspace = true }
 percent-encoding = { workspace = true }
 ring = { workspace = true }

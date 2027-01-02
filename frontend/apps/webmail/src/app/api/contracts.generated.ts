@@ -31,8 +31,18 @@ export type Code =
   | 'no_trash'
   | 'folder_changed'
   | 'too_many_streams'
+  | 'no_sending'
+  | 'recipients_refused'
+  | 'letter_refused'
+  | 'letter_too_large'
+  | 'try_later'
+  | 'no_room'
+  | 'upload_gone'
+  | 'original_gone'
   | 'internal';
 export type Role = 'inbox' | 'drafts' | 'sent' | 'junk' | 'trash' | 'archive';
+export type AnswerKind = 'reply' | 'forward';
+export type SentState = 'sending' | 'sent' | 'sent_without_copy' | 'unknown';
 
 export interface Marks {
   add?: Mark[];
@@ -97,6 +107,7 @@ export interface Contents {
 }
 export interface Failure {
   code: Code;
+  recipients?: string[] | null;
   retryAfter?: number | null;
 }
 export interface Folder {
@@ -121,9 +132,47 @@ export interface Letters {
 export interface Me {
   address: string;
   box: string;
+  canSend?: boolean;
+}
+export interface NewUpload {
+  name: string;
+  size: number;
+  type: string;
+}
+export interface Quote {
+  isCut: boolean;
+  text: string;
+}
+export interface Answers {
+  folder: string;
+  kind: AnswerKind;
+  parts?: string[];
+  uid: number;
+  uidValidity: number;
+}
+export interface Recipient {
+  address: string;
+  name?: string;
+}
+export interface Send {
+  answers?: Answers | null;
+  bcc?: Recipient[];
+  cc?: Recipient[];
+  number: string;
+  subject: string;
+  text: string;
+  to: Recipient[];
+  uploads?: string[];
+}
+export interface Sent {
+  state: SentState;
 }
 export interface SignIn {
   login: string;
   password: string;
   remember?: boolean;
+}
+export interface Upload {
+  received: number;
+  upload: string;
 }

@@ -1,7 +1,7 @@
 # The process `webmail`
 
 `keel-webmail serve --config <file>` answers HTTP on a unix socket and reaches the mail server over
-another one. It needs no network: both sockets are files, and the process is meant to run without
+two others, one to read and one to send. It needs no network: every socket is a file, and the process is meant to run without
 any other address family. It starts itself once more for each letter of HTML, see
 [Cleaning in a process apart](#cleaning-in-a-process-apart); whoever builds the crate `keel-webmail` in
 has to offer that command too.
@@ -15,7 +15,8 @@ the start, and the message names it.
 |---|---|---|
 | `socket` | required | The HTTP socket the client listens on, mode `0660`. Its directory must exist. |
 | `imap_socket` | required | The unix socket of the IMAP server. |
-| `state_dir` | required | Sessions and known browsers, `0700`. One process at a time works with it. |
+| `smtp_socket` | none | The unix socket of the mail server that takes letters, see [Sending](#sending). Without it the client only reads. |
+| `state_dir` | required | Sessions, known browsers and the numbers of sent letters, `0700`. One process at a time works with it. |
 | `base_path` | `/` | The path the client lives under, such as `/webmail`. |
 | `limits.failures_per_address` | `20` | Failed sign-ins in ten minutes from one address before it has to wait. |
 | `limits.failures_per_mailbox` | `10` | The same for one mailbox. |
@@ -122,6 +123,9 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/letter/body?folder=&uidValidity=&uid=` | none | `200` with a page of HTML for a frame |
 | `GET m/{box}/letter/part?folder=&uidValidity=&uid=&part=` | none | `200` with the bytes of one part |
 | `GET m/{box}/letter/raw?folder=&uidValidity=&uid=` | none | `200` with the whole letter as it was sent |
+| `GET m/{box}/letter/text?folder=&uidValidity=&uid=` | none | `200` with `Quote`: the text to quote, of HTML only the words, at most 64 KiB; `isCut` says that there was more |
+| `POST m/{box}/send` | `Send`, up to 512 KiB | `200` with `Sent`, see [Sending](#sending) |
+| `POST m/{box}/uploads` and below it | `NewUpload` | `no_sending`: files are not taken yet |
 | `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
@@ -139,6 +143,15 @@ Every failure is a `Failure` with a `code`.
 - `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
   256, or half of `http_connections` when that is less. For `letter/part` and `letter/raw`: 16 downloads
   of the session or 48 of the mailbox are open, and none of them ended within 20 seconds.
+- `no_sending`: there is no `smtp_socket`. `canSend` of `Me` says so beforehand.
+- `recipients_refused`: `recipients` names the addresses that are none or that the mail server refused
+  for good, at most 10 of the latter. Nobody got the letter.
+- `letter_refused`: the mail server refused the letter or its sender for good.
+- `letter_too_large`: the letter is larger than the mail server takes, or the request than 512 KiB.
+- `try_later`: the mail server refused for now, a limit of letters in an hour for example, or too many
+  letters wait already or are being read from browsers.
+- `upload_gone`: a file of the letter is not there.
+- `no_room` and `original_gone` belong to files and are not answered yet.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -306,6 +319,61 @@ the session. When it breaks off, so does the
 connection: a cut file is never told to be whole. The 30 seconds for an answer are counted until its
 first bytes, then for each piece anew.
 
+## Sending
+
+`send` hands a letter to the mail server and puts a copy into the folder with the role `sent`. Whoever
+writes it picks a `number` for it, 16 random bytes in base64url, and repeats the same request with the
+same number until the outcome is known. A letter is never sent twice for one number.
+
+| `state` | Meaning |
+|---|---|
+| `sending` | It is not over after 20 seconds. Ask again with the same request. |
+| `sent` | The mail server took the letter and the copy is in its folder. |
+| `sent_without_copy` | It took the letter, and there is no copy: no folder, no room, or no answer in a minute. |
+| `unknown` | The connection or the program broke off after the end of the letter and before the answer. |
+
+`recipients_refused`, `letter_refused`, `letter_too_large`, `upload_gone` and `mail_unavailable` mean that
+the letter did not go, and so does `try_later`, unless an earlier request with the same number is still
+without an outcome, see the limits below. Such a failure is not remembered, so the letter may be corrected
+and sent with the same number. Any other failure says nothing about it: after `signed_out`, for example,
+sign in again and repeat the request. `unknown` stays `unknown`:
+the client never sends such a letter again by itself, and a person who decides to do so needs a new
+number. A request that is broken off does not stop the letter.
+
+- **On the disk.** `sent/<SHA-256 of the mailbox and the number>` holds for 24 hours what became of a
+  letter: the SHA-256 of the address and one word, no recipients and no text. The word is written before
+  the end of the letter is told to the mail server; when it cannot be written, the letter does not go.
+  A word that cannot be read back counts as `unknown` for as long.
+  The letter itself is a file without a name in `letters/`, gone with the process.
+- **The sender** is always the address of the mailbox, in the envelope and in `From`, without a name. The
+  mail server has the last word: it signs the mailbox in with its password and has to refuse the
+  addresses that are not its own.
+- **Recipients**: at most 100 in `to`, `cc` and `bcc` together, each named to the mail server once. When
+  it refuses one of them, nobody gets the letter. The domain may have letters outside of ASCII, the part
+  before the `@` may not. `bcc` is not in the letter, only in the copy.
+- **An answer** (`answers` with `reply`) gets `In-Reply-To` and `References` from the letter it names, and
+  goes without them when that letter is gone. After the copy the letter is flagged as answered, or as
+  forwarded, if that can be done.
+- **Limits**: 1000 characters of the subject and of a name. 4 letters are handed over at one time and one
+  of each mailbox; with those that wait there are up to 32, and 8 of a mailbox. 16 requests are read at
+  one time and 2 of each session; a further one waits for 5 seconds and is `try_later`. That answer is
+  given before its number is known, so it says nothing about an earlier request with the same number.
+
+When the program is told to stop, it waits up to 15 seconds for the letters on their way, after the up to
+10 seconds for the requests.
+
+The mail server has to offer a service of its own on `smtp_socket`, which
+
+- takes `AUTH PLAIN` without TLS, since nothing but the client may open the socket, and refuses whoever
+  did not sign in;
+- names `SIZE`, and refuses an unknown recipient of its own domains with `5xx` at once;
+- holds an address to its mailbox (`reject_authenticated_sender_login_mismatch` of Postfix), with the code
+  `5.7.1`.
+
+For Postfix it is a service `smtpd` of the type `unix`; see `hack/stand/Dockerfile`. When the mail server
+refuses a password there, it is asked about once more over IMAP: every session of the mailbox ends when
+it is refused there too, and otherwise the answer is `mail_unavailable` with an `error` in the journal.
+
 ## Events
 
 `events` is a stream of server-sent events without names and ids. An event with a `folder` says that
@@ -387,7 +455,9 @@ browser that asked.
 ## Journal
 
 It never holds passwords, cookies or what was typed as a login that failed, and nothing of a letter: no
-subjects, no addresses of senders, no names of folders. Of an error of the mail server only its code is
+subjects, no addresses of senders and recipients, no names of folders. A letter that was sent is a line
+with the mailbox, the number of its recipients and its size; a refused one is a line with the code and
+the extended code of the mail server. Of an error of the mail server only its code is
 written. Of a fault in the program only its place in the code is written, since the words of a fault may
 quote what was being read.
 
@@ -401,7 +471,7 @@ program who writes through `log`, and does not build when it is on.
 `letter_html` that cleaned HTML holds nothing but what is allowed, without a child and its limits, and
 `letter_parts` that a part is unpacked by pieces as at once, and that the name of a file is only a name.
 
-`hack/stand/run.sh <binary>` runs the client without a network against Dovecot of Debian 13 in a
+`hack/stand/run.sh <binary>` runs the client without a network against Dovecot and Postfix of Debian 13 in a
 container with 256 MiB for everything, where two letters that unfold are opened at once. CI does it on
 every pull request. With a second argument, a directory, it leaves there the pages of its letters as
 they were answered, the hostile ones of `hack/stand/letters` among them, and `LETTERS=<directory> pnpm

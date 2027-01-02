@@ -9,13 +9,19 @@ use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::address;
 use crate::body::Body;
-use crate::secret::Secret;
+use crate::letter::{AnswerKind, Draft};
+use crate::secret::{Secret, Token};
 use crate::source::{
     Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Opened, Order, Page, Person,
+    Which,
 };
 
 const LETTERS_MAX: usize = 500;
+const RECIPIENTS_MAX: usize = 100;
+const LINE_MAX: usize = 1000;
+const FILES_MAX: usize = 20;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +39,8 @@ pub(crate) struct Me {
     pub(crate) address: String,
     #[serde(rename = "box")]
     pub(crate) number: String,
+    #[serde(default)]
+    pub(crate) can_send: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -215,6 +223,147 @@ impl Act {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Quote {
+    pub(crate) text: String,
+    pub(crate) is_cut: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Send {
+    number: String,
+    #[schemars(length(max = 100))]
+    to: Vec<Recipient>,
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    cc: Vec<Recipient>,
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    bcc: Vec<Recipient>,
+    #[schemars(length(max = 1000))]
+    subject: String,
+    text: String,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    uploads: Vec<String>,
+    answers: Option<Answers>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Recipient {
+    #[serde(default)]
+    #[schemars(length(max = 1000))]
+    name: String,
+    address: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Answers {
+    kind: AnswerKind,
+    folder: String,
+    uid_validity: u32,
+    uid: NonZeroU32,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    parts: Vec<String>,
+}
+
+impl Send {
+    fn is_within(&self) -> bool {
+        let people = [&self.to, &self.cc, &self.bcc].into_iter().flatten();
+        let is_short = |text: &str| text.chars().count() <= LINE_MAX;
+        (1..=RECIPIENTS_MAX).contains(&people.clone().count())
+            && people.clone().all(|one| is_short(&one.name))
+            && is_short(&self.subject)
+            && self.uploads.len() <= FILES_MAX
+            && self
+                .uploads
+                .iter()
+                .all(|one| Token::<16>::parse(one).is_some())
+    }
+
+    pub(crate) fn draft(self) -> Result<Draft, Failure> {
+        let is_within = self.is_within();
+        let number = Token::parse(&self.number).filter(|_| is_within);
+        let number = number.ok_or(Code::BadRequest)?;
+        let answers = match self.answers {
+            Some(answers) => Some(answers.read().ok_or(Code::BadRequest)?),
+            None => None,
+        };
+        let mut wrong = Vec::new();
+        let [to, cc, bcc] = [self.to, self.cc, self.bcc].map(|people| {
+            let parsed = people.into_iter().filter_map(|one| {
+                let parsed = address::Recipient::parse(one.name, one.address.clone());
+                if parsed.is_none() {
+                    wrong.push(one.address);
+                }
+                parsed
+            });
+            parsed.collect()
+        });
+        if !wrong.is_empty() {
+            return Err(Failure::of_recipients(wrong));
+        }
+        Ok(Draft {
+            number,
+            to,
+            cc,
+            bcc,
+            subject: self.subject,
+            text: self.text,
+            answers,
+            has_files: !self.uploads.is_empty(),
+        })
+    }
+}
+
+impl Answers {
+    fn read(self) -> Option<(AnswerKind, Which)> {
+        let which = Which {
+            folder: FolderName::parse(&self.folder)?,
+            uid_validity: self.uid_validity,
+            uid: self.uid.get(),
+        };
+        self.parts.is_empty().then_some((self.kind, which))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SentState {
+    Sending,
+    Sent,
+    SentWithoutCopy,
+    Unknown,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Sent {
+    pub(crate) state: SentState,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(dead_code, reason = "files are not taken yet")]
+pub(crate) struct NewUpload {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: u32,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Upload {
+    upload: String,
+    received: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
@@ -231,22 +380,41 @@ pub(crate) enum Code {
     NoTrash,
     FolderChanged,
     TooManyStreams,
+    NoSending,
+    RecipientsRefused,
+    LetterRefused,
+    LetterTooLarge,
+    TryLater,
+    #[expect(dead_code, reason = "files are not taken yet")]
+    NoRoom,
+    UploadGone,
+    #[expect(dead_code, reason = "files are not taken yet")]
+    OriginalGone,
     Internal,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failure {
     code: Code,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipients: Option<Vec<String>>,
 }
 
 impl Failure {
     pub(crate) fn too_many(wait: Duration) -> Self {
         Self {
-            code: Code::TooManyAttempts,
             retry_after: Some(wait.as_secs() + 1),
+            ..Self::from(Code::TooManyAttempts)
+        }
+    }
+
+    pub(crate) fn of_recipients(addresses: Vec<String>) -> Self {
+        Self {
+            recipients: Some(addresses),
+            ..Self::from(Code::RecipientsRefused)
         }
     }
 
@@ -259,11 +427,19 @@ impl Failure {
             Code::BadRequest => StatusCode::BAD_REQUEST,
             Code::WrongOrigin => StatusCode::FORBIDDEN,
             Code::NotFound | Code::NoFolder => StatusCode::NOT_FOUND,
-            Code::FolderChanged | Code::NoTrash => StatusCode::CONFLICT,
+            Code::FolderChanged | Code::NoTrash | Code::NoSending | Code::OriginalGone => {
+                StatusCode::CONFLICT
+            }
+            Code::UploadGone => StatusCode::GONE,
+            Code::LetterTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Code::RecipientsRefused | Code::LetterRefused => StatusCode::UNPROCESSABLE_ENTITY,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
             Code::TooManyAttempts | Code::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
-            Code::MailUnavailable | Code::TooSlow => StatusCode::SERVICE_UNAVAILABLE,
+            Code::MailUnavailable | Code::TooSlow | Code::TryLater => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Code::NoRoom => StatusCode::INSUFFICIENT_STORAGE,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -274,6 +450,7 @@ impl From<Code> for Failure {
         Self {
             code,
             retry_after: None,
+            recipients: None,
         }
     }
 }

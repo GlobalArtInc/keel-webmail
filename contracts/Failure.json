@@ -6,6 +6,15 @@
     "code": {
       "$ref": "#/$defs/Code"
     },
+    "recipients": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "retryAfter": {
       "type": [
         "integer",
@@ -35,6 +44,14 @@
         "no_trash",
         "folder_changed",
         "too_many_streams",
+        "no_sending",
+        "recipients_refused",
+        "letter_refused",
+        "letter_too_large",
+        "try_later",
+        "no_room",
+        "upload_gone",
+        "original_gone",
         "internal"
       ]
     }

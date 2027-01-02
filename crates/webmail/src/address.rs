@@ -1,6 +1,8 @@
 use std::fmt;
 use std::net::Ipv6Addr;
 
+use idna::{AsciiDenyList, domain_to_ascii_cow};
+
 use crate::secret::Digest;
 
 const OWN_NAME: &str = "webmail.";
@@ -60,15 +62,15 @@ impl Address {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.to_ascii_lowercase();
         let (local, domain) = text.split_once('@')?;
-        let is_local = (1..=LOCAL_MAX).contains(&local.len())
-            && local
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || LOCAL_MARKS.contains(&byte));
-        (is_local && is_domain(domain)).then_some(Self(text))
+        (is_local(local) && is_domain(domain)).then_some(Self(text))
     }
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        self.0.split_once('@').map_or("", |(_, domain)| domain)
     }
 
     pub(crate) fn digest(&self) -> Digest {
@@ -80,6 +82,37 @@ impl fmt::Display for Address {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(&self.0)
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Recipient {
+    pub(crate) name: String,
+    pub(crate) given: String,
+    address: String,
+}
+
+impl Recipient {
+    pub(crate) fn parse(name: String, given: String) -> Option<Self> {
+        let (local, domain) = given.trim().split_once('@')?;
+        let domain = domain_to_ascii_cow(domain.as_bytes(), AsciiDenyList::STD3).ok()?;
+        let address = format!("{local}@{domain}");
+        (is_local(local) && is_domain(&domain)).then_some(Self {
+            name,
+            given,
+            address,
+        })
+    }
+
+    pub(crate) fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+fn is_local(local: &str) -> bool {
+    (1..=LOCAL_MAX).contains(&local.len())
+        && local
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || LOCAL_MARKS.contains(&byte))
 }
 
 fn port_of(text: &str) -> Option<u16> {
@@ -154,6 +187,46 @@ mod tests {
         ] {
             assert_eq!(complete(login, "webmail.example.org"), None, "{login:?}");
         }
+    }
+
+    #[test]
+    fn a_recipient_keeps_the_case_of_its_name_and_has_a_domain_in_ascii() {
+        let parsed = |given: &str| {
+            let one = Recipient::parse(String::new(), given.to_owned())?;
+            Some(one.address().to_owned())
+        };
+        for (given, address) in [
+            (" Anna.B+c@Example.ORG ", "Anna.B+c@example.org"),
+            (
+                "anna@пример.испытание",
+                "anna@xn--e1afmkfd.xn--80akhbyknj4f",
+            ),
+            ("anna@BÜCHER.example", "anna@xn--bcher-kva.example"),
+        ] {
+            assert_eq!(parsed(given).as_deref(), Some(address));
+        }
+        for given in [
+            "",
+            "anna",
+            "@example.org",
+            "anna@",
+            "анна@example.org",
+            "a@b@example.org",
+            "<anna@example.org>",
+            "anna@example.org> SIZE=1",
+            "anna@example.org>\r\nDATA",
+            "an\r\nna@example.org",
+            "anna\0@example.org",
+            "anna@exa\0mple.org",
+            "anna@example.org\u{2028}x",
+            "anna@example.org/a",
+            "anna@\u{2100}.example",
+            "anna@example..org",
+        ] {
+            assert_eq!(parsed(given), None, "{given:?}");
+        }
+        let long = format!("{}@example.org", "a".repeat(LOCAL_MAX + 1));
+        assert_eq!(parsed(&long), None);
     }
 
     #[test]

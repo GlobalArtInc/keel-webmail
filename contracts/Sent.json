@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sent",
+  "type": "object",
+  "properties": {
+    "state": {
+      "$ref": "#/$defs/SentState"
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "$defs": {
+    "SentState": {
+      "type": "string",
+      "enum": [
+        "sending",
+        "sent",
+        "sent_without_copy",
+        "unknown"
+      ]
+    }
+  }
+}
