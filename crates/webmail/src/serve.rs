@@ -60,6 +60,10 @@ pub fn start_log(log: &Log) {
         LogFormat::Json => lines.json().init(),
         LogFormat::Text => lines.with_ansi(false).init(),
     }
+    std::panic::set_hook(Box::new(|fault| {
+        let place = fault.location().map(ToString::to_string);
+        tracing::error!(place, "a fault in the program");
+    }));
 }
 
 pub async fn run(config: Config) -> Result<(), RunError> {

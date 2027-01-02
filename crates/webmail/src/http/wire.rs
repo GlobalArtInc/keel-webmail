@@ -9,8 +9,11 @@ use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::body::Body;
 use crate::secret::Secret;
-use crate::source::{Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Order, Page};
+use crate::source::{
+    Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Opened, Order, Page, Person,
+};
 
 const LETTERS_MAX: usize = 500;
 
@@ -82,6 +85,61 @@ impl From<Difference> for Changes {
             vanished: difference.vanished,
             added: difference.added,
             reload: difference.reload,
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Attachment {
+    part: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: u32,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Contents {
+    uid: u32,
+    from: Option<Person>,
+    to: Vec<Person>,
+    cc: Vec<Person>,
+    reply_to: Vec<Person>,
+    has_more_people: bool,
+    subject: String,
+    sent: Option<String>,
+    size: u32,
+    attachments: Vec<Attachment>,
+    has_remote_pictures: bool,
+    is_reduced: bool,
+}
+
+impl Contents {
+    pub(crate) fn new(opened: Opened, body: &Body) -> Self {
+        let parts = opened.parts.into_iter();
+        let listed = parts.filter(|part| !body.pictures.contains(&part.path));
+        Self {
+            uid: opened.uid,
+            from: opened.from,
+            to: opened.to,
+            cc: opened.cc,
+            reply_to: opened.reply_to,
+            has_more_people: opened.has_more_people,
+            subject: opened.subject,
+            sent: opened.sent,
+            size: opened.size,
+            attachments: listed
+                .map(|part| Attachment {
+                    part: part.path,
+                    name: part.name,
+                    kind: part.kind,
+                    size: part.size,
+                })
+                .collect(),
+            has_remote_pictures: body.has_remote_pictures,
+            is_reduced: body.is_reduced,
         }
     }
 }

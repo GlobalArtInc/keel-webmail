@@ -17,6 +17,8 @@ use tokio::time::timeout;
 pub(crate) use clean::checking;
 pub(crate) use clean::{Picture, Pictures};
 
+use crate::source::{TextPart, whole_text};
+
 const WITHIN: Duration = Duration::from_secs(2);
 const MEASURED_WITHIN: Duration = Duration::from_millis(500);
 const AT_ONCE: usize = 4;
@@ -30,11 +32,16 @@ font:12px/1.5 system-ui,sans-serif;color:#7a3e00;background:#fff0d6;overflow-wra
 
 static TURNS: Semaphore = Semaphore::const_new(AT_ONCE);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Written {
-    pub(crate) text: String,
-    pub(crate) is_html: bool,
+pub(crate) struct Coded {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) part: TextPart,
     pub(crate) is_cut: bool,
+}
+
+struct Written {
+    text: String,
+    is_html: bool,
+    is_cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,13 +52,36 @@ pub(crate) struct Body {
     pub(crate) pictures: BTreeSet<String>,
 }
 
-pub(crate) async fn body(written: Written, pictures: Pictures) -> Option<Body> {
+impl Body {
+    pub(crate) fn empty(is_reduced: bool) -> Self {
+        Self {
+            page: page(""),
+            has_remote_pictures: false,
+            is_reduced,
+            pictures: BTreeSet::new(),
+        }
+    }
+}
+
+pub(crate) async fn body(coded: Coded, pictures: Pictures) -> Option<Body> {
+    let written = spawn_blocking(move || {
+        let (text, is_cut) = whole_text(&coded.bytes, &coded.part);
+        Written {
+            text,
+            is_html: coded.part.is_html,
+            is_cut: is_cut || coded.is_cut,
+        }
+    });
+    shown(written.await.ok()?, pictures).await
+}
+
+async fn shown(written: Written, pictures: Pictures) -> Option<Body> {
     let written = Arc::new(written);
     if written.is_html && !written.is_cut {
         let (own, turn) = (written.clone(), TURNS.acquire().await.ok()?);
         let work = spawn_blocking(move || {
             let _turn = turn;
-            clean::cleaned(&own.text, &pictures, Instant::now() + MEASURED_WITHIN)
+            clean::cleaned(&own.text, pictures, Instant::now() + MEASURED_WITHIN)
         });
         match timeout(WITHIN, work).await {
             Ok(Ok(Some(cleaned))) => {
@@ -105,14 +135,14 @@ mod tests {
     #[tokio::test]
     async fn html_is_cleaned_and_text_is_escaped() {
         let sent = "<p>a</p><script>b</script>";
-        let shown = body(html(sent.to_owned()), Pictures::new()).await.unwrap();
+        let shown = shown(html(sent.to_owned()), Pictures::new()).await.unwrap();
         assert!(shown.page.ends_with("<body><p>a</p></body></html>"));
         assert!(!shown.is_reduced);
         let written = Written {
             is_html: false,
             ..html(sent.to_owned())
         };
-        let shown = body(written, Pictures::new()).await.unwrap();
+        let shown = shown(written, Pictures::new()).await.unwrap();
         assert!(shown.page.contains("&lt;script&gt;b&lt;/script&gt;"));
         assert!(!shown.is_reduced);
     }
@@ -128,7 +158,7 @@ mod tests {
             ..html("<p>deep".to_owned())
         };
         for written in [html(deep), cut] {
-            let shown = body(written, Pictures::new()).await.unwrap();
+            let shown = shown(written, Pictures::new()).await.unwrap();
             assert!(shown.is_reduced);
             assert!(shown.page.contains("deep") && !shown.page.contains("<b>"));
             assert!(!shown.page.contains("<img"));

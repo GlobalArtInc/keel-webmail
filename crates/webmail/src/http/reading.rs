@@ -207,7 +207,7 @@ async fn are_started(lease: &mut Lease, letters: &mut [Letter]) -> bool {
     }
 }
 
-fn bounded() -> Detail {
+pub(super) fn bounded() -> Detail {
     tracing::warn!("letters are read again with a bounded part of their headers");
     Detail::Bounded
 }

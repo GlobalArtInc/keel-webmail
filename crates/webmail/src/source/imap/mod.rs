@@ -1113,7 +1113,8 @@ mod tests {
                     return "* STATUS \"INBOX\" (UIDVALIDITY 9)\r\nTAG OK done\r\n".to_owned();
                 }
                 _ => {
-                    return "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n".to_owned();
+                    return "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n"
+                        .to_owned();
                 }
             };
             format!("* 1 FETCH (UID 7 BODY[1]<0> {data})\r\nTAG OK done\r\n")

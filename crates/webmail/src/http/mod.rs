@@ -1,7 +1,9 @@
 mod acting;
 mod cookies;
 mod events;
+mod fetching;
 mod listen;
+mod opening;
 mod reading;
 mod visitor;
 pub(crate) mod wire;
@@ -108,6 +110,7 @@ impl App {
             Err(Refusal::NoFolder) => Err(Code::NoFolder.into()),
             Err(Refusal::NoTrash) => Err(Code::NoTrash.into()),
             Err(Refusal::FolderChanged) => Err(Code::FolderChanged.into()),
+            Err(Refusal::NoLetter) => Err(Code::NotFound.into()),
             Err(Refusal::Unreadable) => Err(away("the answer could not be read")),
             Err(Refusal::Unavailable(reason)) => Err(away(&reason)),
         }
@@ -137,6 +140,10 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/me", get(me))
         .route("/api/events", get(events::events))
         .route("/api/m/{box}/folders", get(reading::folders))
+        .route("/api/m/{box}/letter", get(opening::letter))
+        .route("/api/m/{box}/letter/body", get(opening::body))
+        .route("/api/m/{box}/letter/part", get(fetching::part))
+        .route("/api/m/{box}/letter/raw", get(fetching::raw))
         .route("/api/m/{box}/letters", get(reading::letters))
         .route("/api/m/{box}/letters/changes", get(reading::changes))
         .route("/api/m/{box}/letters/act", post(acting::act))
