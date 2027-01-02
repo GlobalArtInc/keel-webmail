@@ -2111,7 +2111,7 @@ async fn a_text_that_is_passed_on_keeps_its_charset() {
     let text = read.attachments().next().unwrap();
     let kind = text.content_type().unwrap();
     assert_eq!(kind.attribute("charset"), Some("windows-1251"));
-    assert_eq!(text.text_contents(), Some("Привет"));
+    assert_eq!(text.text().as_deref(), Some("Привет"));
 }
 
 #[tokio::test]
