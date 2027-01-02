@@ -21,7 +21,7 @@ pub(crate) use imap::{names_of_any_part, quoted, read_any_field};
 pub(crate) use places::{Place, Places, wait};
 #[cfg(fuzzing)]
 pub(crate) use text::read_any_part;
-pub(crate) use text::{TextPart, is_hidden, whole_text};
+pub(crate) use text::{TextPart, file_name, is_hidden, whole_text};
 
 pub(crate) const PAGE: u32 = 50;
 pub(crate) const PIECE: usize = 256 * 1024;
@@ -144,6 +144,7 @@ pub(crate) struct Part {
     pub(crate) path: String,
     pub(crate) name: String,
     pub(crate) kind: String,
+    pub(crate) charset: String,
     pub(crate) size: u32,
     pub(crate) encoding: Encoding,
     pub(crate) id: Option<String>,

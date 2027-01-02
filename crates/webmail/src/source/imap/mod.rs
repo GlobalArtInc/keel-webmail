@@ -514,7 +514,7 @@ impl Mailbox for Open {
             "UID FETCH {} (UID BODY.PEEK[{path}]<{from}.{PIECE}>)",
             which.uid
         );
-        self.ask(&fetch, |line, response| {
+        let reply = self.reply(&fetch, |line, response| {
             let Response::Fetch(_, attributes) = response else {
                 return;
             };
@@ -529,9 +529,13 @@ impl Mailbox for Open {
                     };
                 }
             }
-        })
-        .await?;
-        found.ok_or(Refusal::NoLetter)
+        });
+        match reply.await? {
+            Reply::Done => found.ok_or(Refusal::NoLetter),
+            Reply::Expunged => Err(Refusal::NoLetter),
+            Reply::No(refusal) => Err(refusal),
+            Reply::Bad => Err(not_understood()),
+        }
     }
 
     async fn act(&mut self, order: &Order) -> Result<(), Refusal> {
@@ -1166,5 +1170,21 @@ mod tests {
         }
         let lost = open.piece(&which(9), "2", piece).await;
         assert_eq!(lost, Err(Refusal::NoLetter));
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_letter_that_goes_while_it_is_read_is_not_an_empty_part() {
+        for data in ["NIL", "{3}\r\nabc"] {
+            let mut open = opened(move |command| match command.starts_with("UID FETCH") {
+                true => format!(
+                    "* 1 FETCH (UID 7 BODY[2]<0> {data})\r\n\
+                     TAG NO [EXPUNGEISSUED] Some messages are gone.\r\n"
+                ),
+                false => "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\nTAG OK done\r\n".to_owned(),
+            })
+            .await;
+            let gone = open.piece(&which(9), "2", 0).await;
+            assert_eq!(gone, Err(Refusal::NoLetter), "{data}");
+        }
     }
 }
