@@ -144,6 +144,7 @@ pub(crate) struct Part {
     pub(crate) path: String,
     pub(crate) name: String,
     pub(crate) kind: String,
+    pub(crate) charset: String,
     pub(crate) size: u32,
     pub(crate) encoding: Encoding,
     pub(crate) id: Option<String>,

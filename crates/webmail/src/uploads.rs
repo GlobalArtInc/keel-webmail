@@ -20,6 +20,7 @@ use crate::store::closed_dir;
 
 const MOST_OF_MAILBOX: usize = 40;
 const BYTES_OF_MAILBOX: u64 = 70_000_000;
+const MOST_OF_ALL: usize = 1024;
 const BYTES_OF_ALL: u64 = 1_000_000_000;
 const LEFT_FREE: u64 = 500_000_000;
 const KEPT_FOR: u64 = 6 * 60 * 60;
@@ -42,6 +43,7 @@ struct Own {
 #[derive(Default)]
 struct Ledger {
     mailboxes: HashMap<Digest, Own>,
+    count: usize,
     bytes: u64,
     unwritten: u64,
 }
@@ -51,6 +53,7 @@ impl Ledger {
         let own = self.mailboxes.get(&mailbox).copied().unwrap_or_default();
         let has_room = own.count < MOST_OF_MAILBOX
             && own.bytes + size <= BYTES_OF_MAILBOX
+            && self.count < MOST_OF_ALL
             && self.bytes + size <= BYTES_OF_ALL
             && free >= self.unwritten + size + LEFT_FREE;
         if has_room {
@@ -59,6 +62,7 @@ impl Ledger {
                 bytes: own.bytes + size,
             };
             self.mailboxes.insert(mailbox, own);
+            self.count += 1;
             self.bytes += size;
             self.unwritten += size;
         }
@@ -73,6 +77,7 @@ impl Ledger {
                 self.mailboxes.remove(&mailbox);
             }
         }
+        self.count -= 1;
         self.bytes -= size;
         self.unwritten -= unwritten;
     }
@@ -277,6 +282,7 @@ impl Uploads {
             files.push(Attached {
                 name: upload.name.clone(),
                 kind: upload.kind.clone(),
+                charset: None,
                 size: upload.size.into(),
                 kept: upload.kept.clone(),
             });
@@ -353,6 +359,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_files_take_the_places_of_the_program_too() {
+        let mailbox = |at: usize| Digest::of(&(at / MOST_OF_MAILBOX).to_be_bytes());
+        let other = Digest::of(b"other");
+        let mut ledger = Ledger::default();
+        for at in 0..MOST_OF_ALL {
+            assert!(ledger.take(mailbox(at), 0, PLENTY));
+        }
+        assert!(!ledger.take(other, 0, PLENTY));
+        ledger.give_back(mailbox(0), 0, 0);
+        assert!(ledger.take(other, 0, PLENTY));
+        assert!(!ledger.take(other, 0, PLENTY));
+    }
+
+    #[test]
     fn what_was_promised_and_not_written_yet_is_not_promised_again() {
         let (anna, boris) = (Digest::of(b"anna"), Digest::of(b"boris"));
         let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -369,7 +389,7 @@ mod tests {
         assert!(hold(&ledger).take(boris, 1, LEFT_FREE + 41));
         drop(room);
         let left = hold(&ledger);
-        assert_eq!((left.bytes, left.unwritten), (1, 1));
+        assert_eq!((left.count, left.bytes, left.unwritten), (1, 1, 1));
         assert!(!left.mailboxes.contains_key(&anna));
     }
 

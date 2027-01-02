@@ -282,6 +282,13 @@ peak() {
   awk '/VmHWM/ { print $2 }' "/proc/$PID/status"
 }
 
+files_left() {
+  {
+    find "$STATE/letters" "$STATE/uploads" -type f
+    find "/proc/$PID/fd" -lname "$STATE/letters/*" -o -lname "$STATE/uploads/*"
+  } | wc -l
+}
+
 lose_letters() {
   cat >"$WORK/lose.sh" <<'LOSE'
 printf '220 ready\r\n'
@@ -980,8 +987,13 @@ same "without a socket for letters the client only reads" \
   '200 false 409 {"code":"no_sending"}'
 stop
 start
+small=$(upload small.csv "$WORK/small" text/csv)
+upload one.bin "$WORK/one" application/octet-stream >/dev/null
+same "two files without a name wait for their letter" "$(files_left)" 2
+same "a letter takes its file with it" \
+  "$(settled last "$(to_send "$FRIEND" "$(with_files "$small")")") $(files_left)" "sent 1"
 same "the writers sign out" "$(change out sign-out "$writer") $(change out sign-out "$reader")" "204 204"
-same "no letter and no file is left on the disk" "$(find "$STATE/letters" "$STATE/uploads" -type f | wc -l)" 0
+same "no letter and no file is left on the disk" "$(files_left)" 0
 for hidden in "$HIDDEN" nobody@ кириллице "вторая строка" Смета small.csv; do
   same "nothing of the letters that were sent is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done

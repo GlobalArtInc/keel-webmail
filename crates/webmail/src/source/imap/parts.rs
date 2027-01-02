@@ -123,6 +123,7 @@ fn part(
         path,
         name,
         kind,
+        charset: charset(&common.ty.params),
         size: size(other.octets, encoding),
         encoding,
         id: id.filter(|id| !id.is_empty()),
@@ -270,6 +271,7 @@ mod tests {
                 path: "1".to_owned(),
                 name: "a _b_.pdf".to_owned(),
                 kind: "application/pdf".to_owned(),
+                charset: String::new(),
                 size: 58,
                 encoding: Encoding::Base64,
                 id: None,
@@ -278,12 +280,16 @@ mod tests {
                 path: "2".to_owned(),
                 name: NO_NAME.to_owned(),
                 kind: "image/png".to_owned(),
+                charset: String::new(),
                 size: 570,
                 encoding: Encoding::Base64,
                 id: Some("logo@example.org".to_owned()),
             },
         ];
         assert_eq!(parts, wanted);
+        let text = "(\"text\" \"plain\" (\"charset\" \"windows-1251\") NIL NIL \"base64\" 8 1 \
+                    NIL (\"attachment\" NIL))";
+        assert_eq!(read(text).1[0].charset, "windows-1251");
     }
 
     #[test]

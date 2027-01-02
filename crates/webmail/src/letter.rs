@@ -29,6 +29,7 @@ pub(crate) const FILES_BYTES_MAX: u64 = 35_000_000;
 const LINE_BYTES: usize = 57;
 const PACKED_AT_ONCE: usize = LINE_BYTES * 1024;
 const TYPE_MAX: usize = 127;
+const DEFAULT_CHARSET: &str = "us-ascii";
 const ANY_BYTES: &str = "application/octet-stream";
 const ID_MAX: usize = 250;
 const REFERENCES_MAX: usize = 50;
@@ -208,6 +209,7 @@ pub(crate) fn hidden(people: &[Recipient]) -> Vec<u8> {
 pub(crate) struct Attached {
     pub(crate) name: String,
     pub(crate) kind: String,
+    pub(crate) charset: Option<String>,
     pub(crate) size: u64,
     pub(crate) kept: Arc<Kept>,
 }
@@ -215,7 +217,11 @@ pub(crate) struct Attached {
 impl Attached {
     fn write(&self, out: &mut impl Writer) -> io::Result<()> {
         let name = ContentType::new("attachment").attribute("filename", self.name.as_str());
-        field(out, "Content-Type", &ContentType::new(self.kind.as_str()));
+        let mut kind = ContentType::new(self.kind.as_str());
+        if let Some(charset) = &self.charset {
+            kind = kind.attribute("charset", charset.as_str());
+        }
+        field(out, "Content-Type", &kind);
         field(out, "Content-Disposition", &name);
         out.write(b"Content-Transfer-Encoding: base64\r\n\r\n");
         let mut bytes = vec![0; PACKED_AT_ONCE];
@@ -246,6 +252,13 @@ pub(crate) fn file_type(kind: &str) -> String {
         is_token(main) && is_token(sub) && !["message", "multipart"].contains(&main)
     });
     if is_plain { kind } else { ANY_BYTES.to_owned() }
+}
+
+pub(crate) fn charset_of(kind: &str, charset: &str) -> Option<String> {
+    let is_mark = |mark: u8| mark.is_ascii_alphanumeric() || b"-_".contains(&mark);
+    let is_token = (1..=TYPE_MAX).contains(&charset.len()) && charset.bytes().all(is_mark);
+    let is_told = is_token && !charset.eq_ignore_ascii_case(DEFAULT_CHARSET);
+    (is_told && kind.starts_with("text/")).then(|| charset.to_ascii_lowercase())
 }
 
 fn mix(out: &mut impl Writer, text: MimePart<'_>, files: &[Attached]) -> io::Result<()> {
@@ -381,6 +394,7 @@ mod tests {
         Attached {
             name: name.to_owned(),
             kind: file_type(kind),
+            charset: None,
             size: bytes.len() as u64,
             kept: Arc::new(kept),
         }
@@ -439,6 +453,26 @@ mod tests {
             long.as_str(),
         ] {
             assert_eq!(file_type(kind), ANY_BYTES, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_charset_is_one_plain_word_of_a_text() {
+        let known = Some("windows-1251".to_owned());
+        assert_eq!(charset_of("text/plain", "Windows-1251"), known);
+        assert!(charset_of("text/csv", "shift_jis").is_some());
+        let long = "a".repeat(TYPE_MAX + 1);
+        for (kind, charset) in [
+            ("image/png", "utf-8"),
+            ("text/plain", ""),
+            ("text/plain", "US-ASCII"),
+            ("text/plain", "utf-8\r\nBcc: x"),
+            ("text/plain", "utf-8\"; name=\"a"),
+            ("text/plain", "utf-8''a"),
+            ("text/plain", "\u{44f}"),
+            ("text/plain", long.as_str()),
+        ] {
+            assert_eq!(charset_of(kind, charset), None, "{kind} {charset}");
         }
     }
 

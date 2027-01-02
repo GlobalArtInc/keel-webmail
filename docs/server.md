@@ -357,7 +357,8 @@ number. A request that is broken off does not stop the letter.
   it refuses one of them, nobody gets the letter. The domain may have letters outside of ASCII, the part
   before the `@` may not. `bcc` is not in the letter, only in the copy.
 - **An answer** (`answers` with `reply`) gets `In-Reply-To` and `References` from the letter it names, and
-  goes without them when that letter is gone. After the copy the letter is flagged as answered, or as
+  goes without them when that letter is gone. When the mail server says nothing about it for 30 seconds, the
+  letter does not go and the answer is `mail_unavailable`. After the copy the letter is flagged as answered, or as
   forwarded, if that can be done.
 - **Limits**: 1000 characters of the subject and of a name. 4 letters are handed over at one time and one
   of each mailbox; with those that wait there are up to 32, and 8 of a mailbox. 16 requests are read at
@@ -382,11 +383,14 @@ its bytes follow in pieces of up to 512 KiB, each with the place it starts at in
   `message/*` and `multipart/*`, become `application/octet-stream`.
 - **Passing on** (`answers` with `forward`): `parts` names files of that letter as `Contents` does. They
   are read from the mail server when the letter is sent, and count together with the uploads, by their
-  real bytes.
+  real bytes. A text keeps the charset it came with, if that is one word of letters, digits, `-` and `_`;
+  `us-ascii` is left out, since it is the default.
 - **Limits**: 20 files and 35 000 000 bytes in a letter, which grow to 47.9 MB in it, so the mail server has
   to take letters of 50 MB. 40 files and 70 000 000 bytes of a mailbox, 1 000 000 000 of the program, and
   500 000 000 have to stay free on the disk after them; the size that was told counts from the beginning.
   What stays free is for the letters themselves: 4 at a time, with the files they pass on.
+  The program holds 1024 uploads at most, empty ones too, and a further one is `no_room`. Each of them is an
+  open file, so the service needs a limit of open files well above that (`LimitNOFILE` of systemd).
 - **Memory**: neither a file nor a letter is held in memory. What is read from browsers at one time is 16
   letters and 16 pieces of 512 KiB, and a letter on its way takes buffers of up to 256 KiB.
 

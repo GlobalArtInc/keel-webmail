@@ -16,7 +16,7 @@ use super::wire::{Code, Failure, Send, Sent, SentState};
 use super::{Shared, refused};
 use crate::connections::Ticket;
 use crate::letter::{
-    AnswerKind, Attached, Composed, Draft, FILES_BYTES_MAX, Thread, file_type, hidden,
+    AnswerKind, Attached, Composed, Draft, FILES_BYTES_MAX, Thread, charset_of, file_type, hidden,
 };
 use crate::outbox::{Entered, Outcome, Turn};
 use crate::sent::Stage;
@@ -79,6 +79,11 @@ async fn accepted(app: &Shared, number: Number, headers: &HeaderMap, request: Re
     };
     drop(reading);
     app.outbox.outcome(name, awaited).await
+}
+
+async fn in_time<T>(read: impl Future<Output = Result<T, Refusal>>) -> Result<T, Refusal> {
+    let late = |_| Err(Refusal::unavailable("a letter was not read in time"));
+    timeout(ORIGINAL_WITHIN, read).await.unwrap_or_else(late)
 }
 
 struct Sending {
@@ -172,9 +177,11 @@ impl Sending {
             written.map_err(Failure::of_files)?;
             size += length;
             if is_last {
+                let kind = file_type(&part.kind);
                 return Ok(Attached {
                     name: part.name.clone(),
-                    kind: file_type(&part.kind),
+                    charset: charset_of(&kind, &part.charset),
+                    kind,
                     size,
                     kept,
                 });
@@ -193,8 +200,7 @@ impl Sending {
         &self,
         read: impl Future<Output = Result<T, Refusal>>,
     ) -> Result<T, Failure> {
-        let late = |_| Err(Refusal::unavailable("a letter was not read in time"));
-        match timeout(ORIGINAL_WITHIN, read).await.unwrap_or_else(late) {
+        match in_time(read).await {
             Err(Refusal::NoFolder | Refusal::FolderChanged | Refusal::NoLetter) => {
                 Err(Code::OriginalGone.into())
             }
@@ -206,19 +212,7 @@ impl Sending {
         let Some((AnswerKind::Reply, which)) = &self.draft.answers else {
             return Ok(Thread::default());
         };
-        let connections = &self.app.connections;
-        let outcome = loop {
-            let lease = connections.lease(&self.session, self.ticket).await;
-            let mut lease = match lease {
-                Ok(lease) => lease,
-                Err(refusal) => break Err(refusal),
-            };
-            let outcome = lease.mailbox.thread(which).await;
-            if let Some(outcome) = connections.settle(lease, outcome) {
-                break outcome;
-            }
-        };
-        match outcome {
+        match in_time(self.fields_of_thread(which)).await {
             Err(
                 refusal @ (Refusal::NoFolder
                 | Refusal::FolderChanged
@@ -231,6 +225,17 @@ impl Sending {
             outcome => {
                 let fields = self.app.judged(&self.session.address, outcome).await?;
                 Ok(Thread::of(&fields))
+            }
+        }
+    }
+
+    async fn fields_of_thread(&self, which: &Which) -> Result<Vec<u8>, Refusal> {
+        let connections = &self.app.connections;
+        loop {
+            let mut lease = connections.lease(&self.session, self.ticket).await?;
+            let outcome = lease.mailbox.thread(which).await;
+            if let Some(outcome) = connections.settle(lease, outcome) {
+                return outcome;
             }
         }
     }

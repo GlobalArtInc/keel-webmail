@@ -39,6 +39,7 @@ struct Server {
     is_stuck: Mutex<bool>,
     is_slow: Mutex<bool>,
     is_cut: Mutex<bool>,
+    is_silent: Mutex<bool>,
     asked: AtomicUsize,
     open: AtomicUsize,
     orders: Mutex<Vec<Order>>,
@@ -111,6 +112,7 @@ fn listed(path: &str, name: &str, kind: &str) -> Part {
         path: path.to_owned(),
         name: name.to_owned(),
         kind: kind.to_owned(),
+        charset: String::new(),
         size: 8,
         encoding: Encoding::Base64,
         id: (path == "2").then(|| "logo@example.org".to_owned()),
@@ -225,6 +227,14 @@ impl Mailbox for Opened {
                 ],
                 ..Default::default()
             }),
+            (9, 11, Detail::Whole) => Ok(crate::source::Opened {
+                uid: 11,
+                parts: vec![Part {
+                    charset: "windows-1251".to_owned(),
+                    ..listed("4", "Письмо.txt", "text/plain")
+                }],
+                ..Default::default()
+            }),
             (9, 6, Detail::Whole) => Err(Refusal::Unreadable),
             (9, 6, Detail::Bounded) => Ok(crate::source::Opened {
                 uid: 6,
@@ -242,6 +252,7 @@ impl Mailbox for Opened {
             ("1", ..) => Ok(b"<b>Hi</b> https://example.org".to_vec()),
             ("2", ..) => Ok(b"iVBORw0KGgo=".to_vec()),
             ("3", ..) => Ok(b"PHN2Zz4=".to_vec()),
+            ("4", ..) => Ok(b"z/Do4uXy".to_vec()),
             ("", 7 | 8, 0) => Ok(vec![b'a'; PIECE]),
             ("", 4, from) if from < 3 * PIECE as u32 => Ok(vec![b'a'; PIECE]),
             ("", 4 | 7, _) => Ok(b"end".to_vec()),
@@ -260,6 +271,9 @@ impl Mailbox for Opened {
 
     async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal> {
         self.still()?;
+        if *self.server.is_silent.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         match which.uid {
             7 => Ok(b"Message-ID: <7@example.org>\r\n\r\n".to_vec()),
             _ => Err(Refusal::NoLetter),
@@ -530,8 +544,12 @@ impl Site {
         let answer = self.declare(own, jar, name, bytes.len()).await;
         let number = answer.body["upload"].as_str().unwrap();
         let path = format!("{own}/uploads/{number}");
-        let answer = self.piece(&path, jar, 0, bytes).await;
-        assert_eq!(answer.body["received"], bytes.len());
+        let mut received = 0;
+        for piece in bytes.chunks(PIECE_MAX) {
+            let answer = self.piece(&path, jar, received, piece).await;
+            received += piece.len();
+            assert_eq!(answer.body["received"], received);
+        }
         number.to_owned()
     }
 
@@ -1611,6 +1629,23 @@ async fn an_answer_to_a_letter_that_is_gone_goes_without_its_thread() {
     assert!(!smtp.letters.lock().unwrap()[0].contains("In-Reply-To"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_mail_server_that_falls_silent_about_a_thread_holds_no_letter() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let mut letter = to_boris();
+    letter["answers"] = json!({ "kind": "reply", "folder": "INBOX", "uidValidity": 9, "uid": 7 });
+    *site.server.is_silent.lock().unwrap() = true;
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENDING);
+    sleep(Duration::from_millis(28_500)).await;
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), AWAY);
+    assert!(smtp.commands.lock().unwrap().is_empty());
+    *site.server.is_silent.lock().unwrap() = false;
+    tokio::time::resume();
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert!(smtp.letters.lock().unwrap()[0].contains("\r\nIn-Reply-To: <7@example.org>\r\n"));
+}
+
 #[tokio::test]
 async fn a_letter_that_was_lost_after_its_end_is_never_sent_again() {
     let (site, smtp) = Site::sending();
@@ -2055,4 +2090,39 @@ async fn a_letter_is_passed_on_with_the_files_that_were_chosen() {
         remove: Vec::new(),
     };
     assert_eq!(orders[0].action, marked);
+}
+
+fn passed_on(uid: u32, part: &str) -> Value {
+    let mut letter = to_boris();
+    letter["answers"] = json!({
+        "kind": "forward", "folder": "INBOX", "uidValidity": 9, "uid": uid, "parts": [part],
+    });
+    letter
+}
+
+#[tokio::test]
+async fn a_text_that_is_passed_on_keeps_its_charset() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = passed_on(11, "4");
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap()[0].clone();
+    let read = MessageParser::new().parse(sent.as_bytes()).unwrap();
+    let text = read.attachments().next().unwrap();
+    let kind = text.content_type().unwrap();
+    assert_eq!(kind.attribute("charset"), Some("windows-1251"));
+    assert_eq!(text.text_contents(), Some("Привет"));
+}
+
+#[tokio::test]
+async fn files_that_are_passed_on_count_together_with_the_uploads() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let whole = usize::try_from(FILES_BYTES_MAX).unwrap();
+    let number = site.upload(&own, &jar, "a", &vec![b'x'; whole - 1]).await;
+    let mut letter = passed_on(7, "3");
+    letter["uploads"] = json!([number]);
+    let answer = site.mail(&own, &jar, &letter).await;
+    assert_eq!(state(&answer), (413, "letter_too_large"));
+    assert!(smtp.commands.lock().unwrap().is_empty());
 }

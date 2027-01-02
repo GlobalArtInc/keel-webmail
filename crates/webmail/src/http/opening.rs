@@ -259,6 +259,7 @@ mod tests {
             path: at.to_string(),
             name: "a".to_owned(),
             kind: kind.to_owned(),
+            charset: String::new(),
             size: 1,
             encoding: Encoding::Base64,
             id: Some(format!("{at}@example.org")),
