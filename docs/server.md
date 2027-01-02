@@ -182,12 +182,12 @@ policy of the page, and its `sandbox` without `allow-scripts`.
   of a link looks like an address and the link leads elsewhere, the real one stands next to it.
 - **Pictures** come only from the letter itself (`cid:`), through `letter/part`. Those from the internet
   are left out, and `hasRemotePictures` says so.
-- **Limits** hold before the cleaning: 1 MiB of text, 20 000 nodes, 200 levels. They are counted by a
-  parser that keeps no text and is stopped between steps of 256 bytes, because a short text can unfold
-  into millions of nodes. Counting may take half a second and the whole work 2 seconds, in a thread of
-  its own, four letters at one time. A letter over a limit is shown as its text without markup, and
-  `isReduced` says so. It is also `true`, with an empty page, when the structure of the letter cannot
-  be read.
+- **Limits** hold before the cleaning: 3 MiB of the encoded part, 1 MiB of text, 20 000 nodes, 200
+  levels. Nodes and levels are counted by a parser that keeps no text and is stopped between steps of
+  256 bytes, because a short text can unfold into millions of nodes. Counting may take half a second and
+  the whole work 2 seconds, in a thread of its own, four letters at one time. A letter over a limit is
+  shown as its text without markup, and `isReduced` says so. It is also `true`, with an empty page, when
+  the structure of the letter cannot be read.
 - The cleaning ends with the cleaner: the addresses next to links are added before its last pass, so
   nothing is added to what it let through.
 
