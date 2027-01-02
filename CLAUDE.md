@@ -12,7 +12,9 @@ mail; the client itself knows nothing about the panel. Read `README.md` first.
   commit messages, and do not borrow their identifiers.
 - Commit messages follow Conventional Commits.
 - One task is one branch from `main` and one pull request into `main`; a green one is squashed.
-  Releases are tags on `main`, and Keel takes the client by a tag.
+  Keel takes the client by a tag.
+- A release tag stands on a commit that holds the built page, and the parent of that commit is `main`.
+  Only the workflow `release` makes such tags. The built page never goes into `main`.
 - Dependencies are MIT, Apache-2.0, BSD or ISC. Anything else is decided in review and listed by name.
 - New common parts of the interface go into phoenix-ui, not here.
 

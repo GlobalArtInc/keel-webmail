@@ -2,7 +2,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::header::{AsHeaderName, CONTENT_SECURITY_POLICY, HOST, ORIGIN, X_FRAME_OPTIONS};
+use axum::http::header::{
+    AsHeaderName, CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN, X_FRAME_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -30,11 +32,13 @@ const LETTER: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'se
     sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox";
 const FOREIGN: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'; sandbox";
+const LASTING: &str = "public, max-age=31536000, immutable";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Letter,
     Foreign,
+    Lasting,
 }
 
 #[derive(Clone)]
@@ -87,6 +91,10 @@ fn dress_apart(headers: &mut HeaderMap, kind: Kind) {
     let policy = match kind {
         Kind::Letter => LETTER,
         Kind::Foreign => FOREIGN,
+        Kind::Lasting => {
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(LASTING));
+            return;
+        }
     };
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
     if kind == Kind::Letter {

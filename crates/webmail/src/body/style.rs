@@ -76,6 +76,7 @@ const LENGTHS: [(&str, f32); 7] = [
 ];
 const SHARES: [(&str, f32); 2] = [("em", 1.0), ("%", 0.01)];
 const SIZE_MAX: f32 = 10_000.0;
+const NUMBER_MAX: f32 = 1e30;
 
 pub(super) fn properties() -> impl Iterator<Item = &'static str> {
     PROPERTIES.into_iter().chain(PADDINGS)
@@ -177,7 +178,7 @@ fn size(word: &str, around: f32) -> Option<f32> {
         None if unit.is_empty() && number == 0.0 => 0.0,
         None => scale(&SHARES, unit)? * around,
     };
-    Some((number * scale).min(SIZE_MAX))
+    Some((number.min(NUMBER_MAX) * scale).min(SIZE_MAX))
 }
 
 pub(super) fn is_color(value: &str) -> bool {
@@ -364,6 +365,16 @@ mod tests {
         ] {
             let size = font_size(style, 20.0);
             assert_eq!(size.map(f32::round), wanted, "{style}");
+        }
+    }
+
+    #[test]
+    fn a_number_without_end_keeps_nothing_at_nothing() {
+        let digits = "9".repeat(400);
+        for unit in ["em", "%"] {
+            let style = format!("font-size:{digits}{unit}");
+            assert_eq!(font_size(&style, 0.0), Some(0.0), "{unit}");
+            assert_eq!(font_size(&style, 20.0), Some(SIZE_MAX), "{unit}");
         }
     }
 }

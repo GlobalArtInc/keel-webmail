@@ -65,6 +65,17 @@ ask() {
     "$@" "http://$host/webmail/api/$path"
 }
 
+page() {
+  local name=$1 path=$2
+  shift 2
+  curl -s --max-time 30 --unix-socket "$SOCKET" -H 'X-Real-IP: 192.0.2.10' \
+    -D "$WORK/$name.headers" -o "$WORK/$name.body" -w '%{http_code}' "$@" "http://$PANEL/webmail$path"
+}
+
+header() {
+  sed -n "s/^$2: \(.*\)\r$/\1/ip" "$WORK/$1.headers"
+}
+
 change() {
   local name=$1 path=$2 jar=$3 host=${HOST_NAME:-$PANEL}
   shift 3
@@ -193,6 +204,22 @@ log:
   level: debug
 YAML
 
+if [ "${1:-}" = open ]; then
+  rm -f "${SOCKET%/*}/open"
+  mailbox "$READER" "$RIGHT"
+  dovecot
+  deliver INBOX "An older letter"
+  printf 'From: Boris <boris@example.org>\r\nTo: Reader <%s>\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n%s\r\n' \
+    "$READER" "A letter of the stand" '<p style="color:#102030">The rich words of <b>the stand</b></p>' |
+    doveadm save -u "$READER" -m INBOX
+  start
+  chmod 0755 "${SOCKET%/*}"
+  chmod 0666 "$SOCKET"
+  touch "${SOCKET%/*}/open"
+  wait "$PID"
+  exit
+fi
+
 mailbox anna@example.org "$RIGHT"
 mailbox odd@example.org "$ODD"
 mailbox idle@example.org "$RIGHT" nologin=y
@@ -214,6 +241,24 @@ same "nothing but a silent loopback is in it" \
   "$(nsenter --target "$PID" --net ip -br link | awk '{print $1, $2}')" "lo DOWN"
 same "letters can be cleaned in a process apart" "$(grep -c "no letter can be cleaned" "$JOURNAL")" 0
 same "the socket is closed to strangers" "$(stat -c %a "$SOCKET")" 660
+
+same "the page is built in" "$(grep -c "without the page" "$JOURNAL")" 0
+same "the path without its slash leads to the page" "$(page bare '') $(header bare location)" "307 /webmail/"
+same "the page has the policy of the client" \
+  "$(page index /) $(header index content-security-policy)" \
+  "200 default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src https://$PANEL/webmail/; form-action https://$PANEL/webmail/; frame-src https://$PANEL/webmail/; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+same "it may not be framed and is asked for anew" \
+  "$(header index x-frame-options) $(header index cache-control)" "DENY no-store"
+script=$(grep -oE 'main-[A-Z2-7]{8}\.js' "$WORK/index.body" | head -n 1 || true)
+same "the program of the page is kept by the browser" \
+  "$(page script "/$script") $(header script cache-control)" "200 public, max-age=31536000, immutable"
+same "and comes packed to whoever asks for it" \
+  "$(page packed "/$script" --compressed) $(header packed content-encoding) $(cmp "$WORK/packed.body" "$WORK/script.body" && echo whole)" \
+  "200 br whole"
+same "the words are there and are asked for anew" \
+  "$(page words /words/ru.json) $(field words 'length > 0') $(header words cache-control)" "200 true no-store"
+same "nothing but the page is shown" \
+  "$(page none /none) $(page own /.gitignore) $(page small "/$script.br")" "404 404 404"
 
 same "a wrong password is refused" "$(sign_in wrong anna@example.org nope) $(body wrong)" "401 $FAILED"
 same "a suspended mailbox is refused alike" "$(sign_in idle idle@example.org "$RIGHT") $(body idle)" "401 $FAILED"

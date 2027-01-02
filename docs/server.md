@@ -41,6 +41,38 @@ is closed after the same time. The answer to a request begins within 30 seconds,
 A connection that takes nothing of its answer for a minute is closed, so a reader that stopped does not
 keep one of the places of `http_connections`.
 
+## The page
+
+The program shows the client itself; the server in front only passes the bytes. Like every other request,
+these need one `Host` and one `X-Real-IP`.
+
+| `GET` or `HEAD` | Answer |
+|---|---|
+| `<base_path>` | `307` to `<base_path>/`; not there when `base_path` is `/` |
+| `<base_path>/` | `index.html` |
+| `<base_path>/<file>` | a file of the built client |
+| anything else | `404 not_found`: the client has no addresses of its own |
+
+- A file comes packed with brotli when the browser takes `br` and the file has a packed twin. The twins
+  have no address themselves.
+- `Cache-Control` is `public, max-age=31536000, immutable` for a file with the hash of the build in its
+  name, such as `main-4GOZ7ABC.js`, and `no-store` for everything else.
+- The policy is that of the API. The page cannot be framed, only `letter/body` can.
+
+The files lie in `crates/webmail/page` and are built into the program. In `main` that directory is empty:
+the crate builds without the page, `has_page()` is `false`, an `error` in the journal says so at the
+start, and only the API answers. A commit with a release tag holds the page.
+
+**With a page of your own.** `pnpm build` and `pnpm page` in `frontend/` put the built client there, with
+the licence of its fonts and the packed twins, and the next `cargo build` takes it in.
+`hack/smoke.sh <binary>` checks that a program shows it.
+
+**Release.** The version is the same in `Cargo.toml` and in `frontend/package.json`. The workflow `release`
+is started by hand on `main` and refuses when the tag `v<version>` exists or the CI of the commit is not
+green. It builds the page with the words published at that moment, checks a program built with it, puts
+the page into a commit on top of `main` and pushes the tag `v<version>` on that commit. Nothing is pushed
+to `main`.
+
 ## The mail server
 
 It has to accept `LOGIN` over the unix socket without TLS. Dovecot does, since it holds a connection
@@ -376,3 +408,8 @@ they were answered, the hostile ones of `hack/stand/letters` among them, and `LE
 e2e:letters` opens them in Chromium: nothing may run, and nothing may be asked for outside of the
 letter. The same is checked with the letters as they were sent, so the frame is known to hold without
 the cleaning.
+
+`hack/stand/open.sh <binary> <directory>` leaves the same mail server and the client running in the
+container `keel-webmail-open`, with the socket `http.sock` in that directory. `pnpm e2e:stand`, with the
+path of that socket in `SOCKET`, signs in there with Chromium and reads a letter, through a proxy that
+ends TLS.
