@@ -1,0 +1,12 @@
+compatibility_level = 3.9
+maillog_file = /var/log/postfix.log
+myhostname = mail.example.org
+mydestination =
+inet_interfaces = loopback-only
+inet_protocols = ipv4
+message_size_limit = 50000000
+virtual_mailbox_limit = 0
+virtual_mailbox_domains = example.org
+virtual_mailbox_base = /var/vmail
+virtual_mailbox_maps = texthash:/etc/postfix/mailboxes
+smtpd_sender_login_maps = texthash:/etc/postfix/senders

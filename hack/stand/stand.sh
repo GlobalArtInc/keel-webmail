@@ -16,6 +16,9 @@ FAILED='{"code":"sign_in_failed"}'
 SIGNED_OUT='{"code":"signed_out"}'
 AWAY='{"code":"mail_unavailable"}'
 READER=reader@example.org
+WRITER=writer@example.org
+FRIEND=friend@example.org
+HIDDEN=hidden@example.org
 PID=
 LISTENER=
 broken=0
@@ -186,7 +189,43 @@ in_time() {
   awk '{ print ($1 <= 0.3) ? "in time" : "late: " $1 }' "$WORK/$1.time"
 }
 
-trap 'if [ $? -ne 0 ]; then tail -n 40 "$JOURNAL" /var/log/dovecot.log; fi' EXIT
+postbox() {
+  for address in "$READER" "$WRITER" "$FRIEND" "$HIDDEN"; do
+    echo "$address $address/Maildir/" >>/etc/postfix/mailboxes
+    echo "$address $address" >>/etc/postfix/senders
+  done
+  postfix start 2>/dev/null
+  socat UNIX-LISTEN:/run/keel-mail/submit.sock,user=keel-webmail,mode=0600,fork \
+    UNIX-CONNECT:/var/spool/postfix/private/keel-webmail 2>/dev/null &
+}
+
+to_send() {
+  local to=$1 extra=${2:-'{}'} number
+  number=$(head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')
+  jq -cn --arg number "$number" --arg to "$to" --argjson extra "$extra" '{
+    number: $number,
+    to: [{ name: "Друг, \"близкий\"", address: $to }],
+    subject: "Тема на кириллице",
+    text: "Первая строка\n.вторая строка"
+  } + $extra'
+}
+
+send() {
+  local name=$1 letter=$2
+  change "$name" "m/$own/send" "$writer" -H 'Content-Type: application/json' --data "$letter"
+}
+
+arrived() {
+  local address=$1 count=$2 held=
+  for _ in $(seq 100); do
+    held=$(doveadm search -u "$address" mailbox INBOX all | wc -l)
+    [ "$held" -ge "$count" ] && break
+    sleep 0.1
+  done
+  echo "$held"
+}
+
+trap 'if [ $? -ne 0 ]; then tail -n 40 "$JOURNAL" /var/log/dovecot.log /var/log/postfix.log; fi' EXIT
 
 install -d -m 0750 -o root -g keel-webmail /run/keel-mail
 install -d -m 0750 -o keel-webmail -g keel-webmail /run/keel-webmail
@@ -196,6 +235,7 @@ install -d -m 0700 -o keel-webmail -g keel-webmail "$STATE"
 cat >"$CONFIG" <<YAML
 socket: $SOCKET
 imap_socket: /run/keel-mail/imap.sock
+smtp_socket: /run/keel-mail/submit.sock
 state_dir: $STATE
 base_path: /webmail
 limits:
@@ -208,6 +248,7 @@ if [ "${1:-}" = open ]; then
   rm -f "${SOCKET%/*}/open"
   mailbox "$READER" "$RIGHT"
   dovecot
+  postbox
   deliver INBOX "An older letter"
   printf 'From: Boris <boris@example.org>\r\nTo: Reader <%s>\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n%s\r\n' \
     "$READER" "A letter of the stand" '<p style="color:#102030">The rich words of <b>the stand</b></p>' |
@@ -681,6 +722,78 @@ sleep 1
 same "no connection is left after it" "$(connections)" 0
 for hidden in "Letter 1" Привет "The text" Счета Archive Desk boris@ clara@ report.pdf "the rich words" evil.example; do
   same "nothing of the letters is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
+done
+
+for address in "$WRITER" "$FRIEND" "$HIDDEN"; do
+  mailbox "$address" "$RIGHT"
+  doveadm mailbox create -u "$address" Sent
+done
+postbox
+same "a writer signs in and may send" \
+  "$(sign_in writer "$WRITER" "$RIGHT") $(field writer .canSend)" "200 true"
+writer=$(jar writer)
+own=$(field writer .box)
+letter=$(to_send "$FRIEND" "{\"bcc\": [{\"address\": \"$HIDDEN\"}]}")
+same "a letter is sent" "$(send sent "$letter") $(body sent)" '200 {"state":"sent"}'
+echo "     it took: $(cat "$WORK/sent.time")"
+same "it reaches the one it names and the one it hides" "$(arrived "$FRIEND" 1) $(arrived "$HIDDEN" 1)" "1 1"
+same "the hidden one is named in the copy alone" \
+  "$(grep -rilE --exclude="dovecot*" "^bcc:.*$HIDDEN" /var/vmail | xargs -n 1 dirname | xargs -n 1 dirname | sort -u)" \
+  "/var/vmail/$WRITER/Maildir/.Sent"
+same "the copy is read already" "$(doveadm search -u "$WRITER" mailbox Sent seen | wc -l)" 1
+same "the friend signs in" "$(sign_in friend "$FRIEND" "$RIGHT")" 200
+reader=$(jar friend)
+box=$(field friend .box)
+same "the letter is read as it was written" \
+  "$(letters came INBOX) $(field came '.letters[0] | "\(.subject)|\(.from.address)|\(.to[0].name)|\(.start)"')" \
+  "200 Тема на кириллице|$WRITER|Друг, \"близкий\"|Первая строка .вторая строка"
+original="folder=INBOX&uidValidity=$(field came .uidValidity)&uid=$(field came '.letters[0].uid')"
+same "its words are there to be quoted" \
+  "$(ask quote "m/$box/letter/text?$original" "$reader") $(field quote '.text | split("\n") | join("|")')" \
+  "200 Первая строка|.вторая строка"
+
+stop
+start
+same "a repeat after a restart sends nothing" \
+  "$(send again "$letter") $(body again) $(sleep 2; arrived "$FRIEND" 1)" '200 {"state":"sent"} 1'
+same "a recipient that is not there is named and nobody gets the letter" \
+  "$(send nobody "$(to_send "$FRIEND" '{"cc": [{"address": "nobody@example.org"}]}')") $(body nobody) $(sleep 2; arrived "$FRIEND" 1)" \
+  '422 {"code":"recipients_refused","recipients":["nobody@example.org"]} 1'
+
+answers=$(jq -cn --argjson came "$(body came)" \
+  '{ answers: { kind: "reply", folder: "INBOX", uidValidity: $came.uidValidity, uid: $came.letters[0].uid } }')
+former_writer=$writer
+former_own=$own
+writer=$reader
+own=$box
+same "the friend answers" "$(send answer "$(to_send "$WRITER" "$answers")") $(body answer)" '200 {"state":"sent"}'
+writer=$former_writer
+own=$former_own
+same "the answer arrives" "$(arrived "$WRITER" 1)" 1
+first=$(grep -rhi --exclude="dovecot*" '^message-id:' "/var/vmail/$WRITER/Maildir/.Sent/" | sed 's/^[^<]*//; s/\r$//')
+same "it belongs to the letter it answers" \
+  "$(grep -rlF --exclude="dovecot*" "In-Reply-To: $first" "/var/vmail/$WRITER/Maildir" | wc -l)" 1
+same "the answered letter is marked" "$(doveadm search -u "$FRIEND" mailbox INBOX answered | wc -l)" 1
+
+postfix stop 2>/dev/null
+letter=$(to_send "$FRIEND")
+same "a mail server that takes no letters is told apart" "$(send away "$letter") $(body away)" "503 $AWAY"
+postfix start 2>/dev/null
+same "the same letter goes when it is back" \
+  "$(send back "$letter") $(body back) $(arrived "$FRIEND" 2)" '200 {"state":"sent"} 2'
+
+stop
+sed '/^smtp_socket:/d' "$CONFIG" >/etc/keel-webmail-reading.yaml
+CONFIG=/etc/keel-webmail-reading.yaml start
+same "without a socket for letters the client only reads" \
+  "$(ask me me "$writer") $(field me .canSend) $(send refused "$letter") $(body refused)" \
+  '200 false 409 {"code":"no_sending"}'
+stop
+start
+same "the writers sign out" "$(change out sign-out "$writer") $(change out sign-out "$reader")" "204 204"
+same "no letter is left on the disk" "$(find "$STATE/letters" -type f | wc -l)" 0
+for hidden in "$HIDDEN" nobody@ кириллице "вторая строка"; do
+  same "nothing of the letters that were sent is in the journal" "$(grep -cF -- "$hidden" "$JOURNAL")" 0
 done
 
 sign_in one anna@example.org "$RIGHT" >/dev/null

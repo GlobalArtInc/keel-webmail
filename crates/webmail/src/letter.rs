@@ -390,8 +390,8 @@ mod tests {
         assert_eq!(thread.references[REFERENCES_MAX - 1], "201@a");
         let text = written(&draft(), &thread).await;
         let read = MessageParser::new().parse(text.as_bytes()).unwrap();
-        let references = read.references().as_text_list().unwrap();
+        let references = read.references().unwrap();
         assert_eq!(references.len(), REFERENCES_MAX);
-        assert_eq!(read.in_reply_to().as_text(), Some("201@a"));
+        assert_eq!(read.in_reply_to().unwrap().first(), Some("201@a"));
     }
 }

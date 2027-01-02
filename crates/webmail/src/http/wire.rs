@@ -273,17 +273,21 @@ struct Answers {
 }
 
 impl Send {
-    pub(crate) fn draft(self) -> Result<Draft, Failure> {
+    fn is_within(&self) -> bool {
         let people = [&self.to, &self.cc, &self.bcc].into_iter().flatten();
         let is_short = |text: &str| text.chars().count() <= LINE_MAX;
-        let is_within = (1..=RECIPIENTS_MAX).contains(&people.clone().count())
+        (1..=RECIPIENTS_MAX).contains(&people.clone().count())
             && people.clone().all(|one| is_short(&one.name))
             && is_short(&self.subject)
             && self.uploads.len() <= FILES_MAX
             && self
                 .uploads
                 .iter()
-                .all(|one| Token::<16>::parse(one).is_some());
+                .all(|one| Token::<16>::parse(one).is_some())
+    }
+
+    pub(crate) fn draft(self) -> Result<Draft, Failure> {
+        let is_within = self.is_within();
         let number = Token::parse(&self.number).filter(|_| is_within);
         let number = number.ok_or(Code::BadRequest)?;
         let answers = match self.answers {
