@@ -65,6 +65,7 @@ interface Held {
   number: string | null;
   pending: Send | null;
   isAwaitingSignIn: boolean;
+  isOutcomeOpen: boolean;
   source: QuoteSource | null;
 }
 
@@ -76,6 +77,15 @@ const REFUSALS: Partial<Record<ErrorCode, WordKey>> = {
   original_gone: 'webmail.compose.error.original_gone',
   mail_unavailable: 'webmail.compose.error.unavailable',
 };
+
+const CLOSING: ReadonlySet<ErrorCode> = new Set([
+  'recipients_refused',
+  'letter_refused',
+  'letter_too_large',
+  'upload_gone',
+  'original_gone',
+  'mail_unavailable',
+]);
 
 const BLANK: Composing = {
   to: [],
@@ -325,6 +335,7 @@ export class ComposeStore {
     });
     if (isAgreed && held === this.held() && this.composing()?.phase === 'unknown') {
       held.number = newNumber();
+      held.isOutcomeOpen = false;
       await this.deliver(held, { ...held.pending, number: held.number });
     }
   }
@@ -380,6 +391,7 @@ export class ComposeStore {
       number: null,
       pending: null,
       isAwaitingSignIn: false,
+      isOutcomeOpen: false,
       source: null,
     };
     this.opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -428,6 +440,7 @@ export class ComposeStore {
           this.patch({ phase: 'unknown' });
           return;
         }
+        held.isOutcomeOpen = true;
         waits = 0;
       } catch (error) {
         if (held !== this.held()) {
@@ -438,7 +451,9 @@ export class ComposeStore {
           this.awaitSignIn(held);
           return;
         }
-        if (code === 'network' || code === 'internal') {
+        const isSilent = code === 'network' || code === 'internal';
+        held.isOutcomeOpen ||= isSilent;
+        if (isSilent || (held.isOutcomeOpen && !CLOSING.has(code))) {
           if (waits === PAUSES.length) {
             this.patch({ phase: 'unresolved' });
             return;
@@ -447,6 +462,7 @@ export class ComposeStore {
           waits += 1;
         } else if (code === 'upload_gone' && !isUploadedAgain && this.uploads().length > 0) {
           isUploadedAgain = true;
+          held.isOutcomeOpen = false;
           const isUploaded = await held.uploads.restart();
           if (held !== this.held()) {
             return;
@@ -466,6 +482,7 @@ export class ComposeStore {
 
   private awaitSignIn(held: Held): void {
     held.isAwaitingSignIn = true;
+    held.isOutcomeOpen = true;
     this.patch({ phase: 'unresolved' });
   }
 
@@ -482,6 +499,7 @@ export class ComposeStore {
     const code = codeOf(error);
     const refused = error instanceof ApiError ? error.recipients : [];
     held.pending = null;
+    held.isOutcomeOpen = false;
     if (code === 'recipients_refused' && refused.length > 0) {
       this.patch({ phase: 'editing', refused });
       return;

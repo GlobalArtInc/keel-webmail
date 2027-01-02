@@ -276,6 +276,21 @@ test('asks about the same letter after a cut, until it learns the outcome', asyn
   expect(rest).toEqual(Array.from({ length: 6 }, () => first));
 });
 
+test('keeps the fields closed when a lost answer is followed by try_later', async ({
+  page,
+  mail,
+}) => {
+  mail.sendAnswers.push('cut', { code: 'try_later' }, 'sent');
+  await started(page, mail);
+  await sendButton(page).click();
+  await expect.poll(() => mail.sends().length).toBe(2);
+  await expect(letterText(page)).toBeDisabled();
+  await expect(page.getByTestId('compose-problem')).toHaveCount(0);
+  await expect(composeWindow(page)).toHaveCount(0);
+  const [first, ...rest] = mail.sends();
+  expect(rest).toEqual([first, first]);
+});
+
 test('sends a letter of unknown outcome anew only after the question', async ({ page, mail }) => {
   mail.sendAnswers.push('unknown');
   await started(page, mail);
