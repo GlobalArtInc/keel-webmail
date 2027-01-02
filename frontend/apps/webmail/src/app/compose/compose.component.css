@@ -1,0 +1,137 @@
+.window {
+  position: fixed;
+  right: 24px;
+  bottom: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 48px));
+  height: min(700px, calc(100dvh - 80px));
+  overflow: hidden;
+  border: 1px solid var(--phx-line);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  outline: none;
+  background: var(--phx-surface);
+  color: var(--phx-ink);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 24%);
+}
+
+.window.folded {
+  width: 320px;
+  height: auto;
+}
+
+.window.full {
+  inset: 0;
+  width: auto;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background: var(--phx-ground);
+  box-shadow: none;
+}
+
+.head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 56px;
+  padding: 0 8px 0 20px;
+  background: var(--phx-accent-soft);
+}
+
+.full .head {
+  gap: 8px;
+  padding: 0 12px 0 8px;
+  background: var(--phx-ground);
+}
+
+h2 {
+  flex: 1;
+  margin: 0;
+  font: 600 16px/24px var(--phx-font-sans);
+}
+
+.content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--phx-surface);
+}
+
+.content[hidden] {
+  display: none;
+}
+
+.full .content {
+  border-radius: 16px 16px 0 0;
+}
+
+.content > phx-banner {
+  flex: none;
+  margin: 8px 12px 0;
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 16px 12px;
+  overflow-y: auto;
+}
+
+fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.link {
+  align-self: flex-start;
+}
+
+.note {
+  margin: 0;
+  color: var(--phx-ink-muted);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.note.problem {
+  color: var(--phx-danger);
+}
+
+.forwarded {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+phx-loader {
+  align-self: flex-start;
+}
+
+footer {
+  display: flex;
+  flex: none;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--phx-ground-deep);
+}
+
+@media (max-width: 640px) {
+  phx-file-picker ::ng-deep .simple:not(.simple_focused) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}

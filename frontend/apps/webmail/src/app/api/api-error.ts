@@ -6,6 +6,7 @@ export class ApiError extends Error {
   constructor(
     readonly code: ErrorCode,
     readonly retryAfter: number | null = null,
+    readonly recipients: string[] = [],
   ) {
     super(code);
   }

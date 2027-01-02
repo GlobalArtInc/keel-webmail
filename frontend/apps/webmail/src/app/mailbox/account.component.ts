@@ -6,6 +6,7 @@ import {
   PhxIconComponent,
   PhxToastService,
 } from '@globalart/phoenix-ui';
+import { ComposeStore } from '../compose/compose.store';
 import { initialsOf } from '../format/people';
 import { Session } from '../session/session';
 import { WordPipe } from '../words/word.pipe';
@@ -83,14 +84,19 @@ export class AccountComponent {
 
   private readonly session = inject(Session);
   private readonly toasts = inject(PhxToastService);
+  private readonly compose = inject(ComposeStore);
   private readonly words = inject(Words);
 
   protected readonly address = this.session.me()?.address ?? '';
   protected readonly initials = initialsOf(this.address);
 
   protected async signOut(): Promise<void> {
+    if (this.compose.holdsSomething() && !(await this.compose.agreesToLose())) {
+      return;
+    }
     try {
       await this.session.signOut();
+      this.compose.discard(false);
     } catch {
       this.toasts.danger(this.words.t('webmail.account.sign_out_failed'));
     }

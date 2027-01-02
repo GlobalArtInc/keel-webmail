@@ -1,4 +1,8 @@
-<phx-layout [class.reading]="store.openUid() !== null" [(sidebarOpen)]="foldersOpen">
+<phx-layout
+  [class.reading]="store.openUid() !== null"
+  [attr.inert]="mobile() && compose.isOpen() ? '' : null"
+  [(sidebarOpen)]="foldersOpen"
+>
   <phx-sidebar
     phxSidebar
     [pinnable]="false"
@@ -12,6 +16,19 @@
         <span class="mail-line">{{ domain }}</span>
       </span>
     </div>
+    @if (canWrite) {
+      <button
+        phxButton
+        icon="square-pen"
+        type="button"
+        rounded
+        class="write"
+        data-testid="compose"
+        (click)="write()"
+      >
+        {{ 'webmail.compose.new' | word }}
+      </button>
+    }
     <mail-folders (chosen)="choose($event)" />
   </phx-sidebar>
   @if (mobile()) {
@@ -27,3 +44,6 @@
     </div>
   </main>
 </phx-layout>
+@if (compose.isOpen()) {
+  <mail-compose />
+}

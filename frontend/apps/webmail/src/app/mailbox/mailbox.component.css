@@ -34,6 +34,12 @@ phx-sidebar.compact .brand-text {
   display: none;
 }
 
+.write {
+  flex: none;
+  justify-content: center;
+  margin: 4px 0 12px;
+}
+
 .screen {
   display: flex;
   flex-direction: column;

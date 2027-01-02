@@ -1,9 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject, OnInit, signal } from '@angular/core';
 import {
   PHX_LAYOUT_MOBILE_QUERY,
+  PhxButtonComponent,
   PhxLayoutComponent,
   PhxSidebarComponent,
 } from '@globalart/phoenix-ui';
+import { ComposeComponent } from '../compose/compose.component';
+import { ComposeStore } from '../compose/compose.store';
 import { matches } from '../platform/narrow';
 import { Session } from '../session/session';
 import { WordPipe } from '../words/word.pipe';
@@ -18,9 +21,11 @@ import { domainOf } from '../signin/sign-in-problem';
   selector: 'mail-mailbox',
   imports: [
     AccountComponent,
+    ComposeComponent,
     FoldersComponent,
     LetterListComponent,
     LetterViewComponent,
+    PhxButtonComponent,
     PhxLayoutComponent,
     PhxSidebarComponent,
     WordPipe,
@@ -32,7 +37,10 @@ import { domainOf } from '../signin/sign-in-problem';
 })
 export class MailboxComponent implements OnInit {
   protected readonly store = inject(MailboxStore);
-  protected readonly domain = domainOf(inject(Session).me()?.address ?? '');
+  protected readonly compose = inject(ComposeStore);
+  private readonly me = inject(Session).me();
+  protected readonly domain = domainOf(this.me?.address ?? '');
+  protected readonly canWrite = this.me?.canSend !== false;
   protected readonly mobile = matches(PHX_LAYOUT_MOBILE_QUERY);
   protected readonly foldersOpen = signal(false);
 
@@ -43,5 +51,10 @@ export class MailboxComponent implements OnInit {
   protected choose(folder: string): void {
     this.foldersOpen.set(false);
     this.store.openFolder(folder);
+  }
+
+  protected write(): void {
+    this.compose.start();
+    this.foldersOpen.set(false);
   }
 }
