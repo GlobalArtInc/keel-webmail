@@ -149,7 +149,7 @@ Every failure is a `Failure` with a `code`.
 - `letter_refused`: the mail server refused the letter or its sender for good.
 - `letter_too_large`: the letter is larger than the mail server takes, or the request than 512 KiB.
 - `try_later`: the mail server refused for now, a limit of letters in an hour for example, or too many
-  letters wait already.
+  letters wait already or are being read from browsers.
 - `upload_gone`: a file of the letter is not there.
 - `no_room` and `original_gone` belong to files and are not answered yet.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
@@ -332,16 +332,18 @@ same number until the outcome is known. A letter is never sent twice for one num
 | `sent_without_copy` | It took the letter, and there is no copy: no folder, no room, or no answer in a minute. |
 | `unknown` | The connection or the program broke off after the end of the letter and before the answer. |
 
-`recipients_refused`, `letter_refused`, `letter_too_large`, `try_later`, `upload_gone` and
-`mail_unavailable` mean that the letter did not go. Such a failure is not remembered, so the letter may be
-corrected and sent with the same number. Any other failure says nothing about it: after `signed_out`, for
-example, sign in again and repeat the request. `unknown` stays `unknown`:
+`recipients_refused`, `letter_refused`, `letter_too_large`, `upload_gone` and `mail_unavailable` mean that
+the letter did not go, and so does `try_later`, unless an earlier request with the same number is still
+without an outcome, see the limits below. Such a failure is not remembered, so the letter may be corrected
+and sent with the same number. Any other failure says nothing about it: after `signed_out`, for example,
+sign in again and repeat the request. `unknown` stays `unknown`:
 the client never sends such a letter again by itself, and a person who decides to do so needs a new
 number. A request that is broken off does not stop the letter.
 
 - **On the disk.** `sent/<SHA-256 of the mailbox and the number>` holds for 24 hours what became of a
   letter: the SHA-256 of the address and one word, no recipients and no text. The word is written before
   the end of the letter is told to the mail server; when it cannot be written, the letter does not go.
+  A word that cannot be read back counts as `unknown` for as long.
   The letter itself is a file without a name in `letters/`, gone with the process.
 - **The sender** is always the address of the mailbox, in the envelope and in `From`, without a name. The
   mail server has the last word: it signs the mailbox in with its password and has to refuse the
@@ -353,7 +355,9 @@ number. A request that is broken off does not stop the letter.
   goes without them when that letter is gone. After the copy the letter is flagged as answered, or as
   forwarded, if that can be done.
 - **Limits**: 1000 characters of the subject and of a name. 4 letters are handed over at one time and one
-  of each mailbox; with those that wait there are up to 32, and 8 of a mailbox.
+  of each mailbox; with those that wait there are up to 32, and 8 of a mailbox. 16 requests are read at
+  one time and 2 of each session; a further one waits for 5 seconds and is `try_later`. That answer is
+  given before its number is known, so it says nothing about an earlier request with the same number.
 
 When the program is told to stop, it waits up to 15 seconds for the letters on their way, after the up to
 10 seconds for the requests.

@@ -9,6 +9,7 @@ use axum::http::Request;
 use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use futures_util::stream::pending;
 use mail_parser::Encoding;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -1739,6 +1740,58 @@ async fn a_request_that_cannot_become_a_letter_never_reaches_the_server() {
     assert_eq!(state(&site.mail(&own, &jar, &nobody).await), bad);
     assert_eq!(site.mail(&own, "", &to_boris()).await.code(), SIGNED_OUT);
     assert!(smtp.commands.lock().unwrap().is_empty());
+}
+
+fn unfinished(site: &Site, own: &str, jar: &str) {
+    let request = site.change(&format!("{own}/send")).header("cookie", jar);
+    let body = Body::from_stream(pending::<Result<Vec<u8>, std::io::Error>>());
+    let request = request.body(body).unwrap();
+    tokio::spawn(site.router.clone().oneshot(request));
+}
+
+const READ: (u16, &str) = (409, "no_sending");
+const TRY_LATER: (u16, &str) = (503, "try_later");
+
+#[tokio::test(start_paused = true)]
+async fn a_session_has_two_letters_read_at_once() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let (other_jar, other) = site.enter().await;
+    for _ in 0..2 {
+        unfinished(&site, &own, &jar);
+    }
+    sleep(Duration::from_secs(1)).await;
+    let refused = site.mail(&own, &jar, &to_boris()).await;
+    assert_eq!(state(&refused), TRY_LATER);
+    let read = site.mail(&other, &other_jar, &to_boris()).await;
+    assert_eq!(state(&read), READ);
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(state(&site.mail(&own, &jar, &to_boris()).await), READ);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sixteen_letters_are_read_at_once_by_the_program() {
+    let site = Site::own();
+    for _ in 0..8 {
+        let (jar, own) = site.enter().await;
+        unfinished(&site, &own, &jar);
+        unfinished(&site, &own, &jar);
+    }
+    let (jar, own) = site.enter().await;
+    sleep(Duration::from_secs(1)).await;
+    let refused = site.mail(&own, &jar, &to_boris()).await;
+    assert_eq!(state(&refused), TRY_LATER);
+}
+
+#[tokio::test]
+async fn a_letter_longer_than_other_requests_is_sent_whole() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let mut letter = to_boris();
+    letter["text"] = json!("words of a letter\n".repeat(6000));
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap()[0].clone();
+    assert_eq!(sent.matches("words of a letter").count(), 6000);
 }
 
 #[tokio::test]

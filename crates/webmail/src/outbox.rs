@@ -21,6 +21,9 @@ use crate::submit::{Envelope, Failed, submit};
 const AT_ONCE: usize = 4;
 const AT_ONCE_PER_MAILBOX: usize = 1;
 const MOST: usize = 32;
+const READ_AT_ONCE: usize = 16;
+const READ_AT_ONCE_PER_SESSION: usize = 2;
+const READ_TURN_WITHIN: Duration = Duration::from_secs(5);
 const MOST_PER_MAILBOX: usize = 8;
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -44,6 +47,8 @@ pub(crate) struct Outbox {
     journal: Journal,
     places: Arc<Semaphore>,
     own: Shares,
+    reading: Arc<Semaphore>,
+    own_reading: Shares,
     gate: tokio::sync::Mutex<()>,
     running: Mutex<HashMap<Digest, Running>>,
     quiet: Notify,
@@ -131,6 +136,8 @@ impl Outbox {
             journal: Journal::open(state.join("sent"), clock)?,
             places: Arc::new(Semaphore::new(AT_ONCE)),
             own: Shares::new(AT_ONCE_PER_MAILBOX),
+            reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
+            own_reading: Shares::new(READ_AT_ONCE_PER_SESSION),
             gate: tokio::sync::Mutex::default(),
             running: Mutex::default(),
             quiet: Notify::new(),
@@ -140,6 +147,19 @@ impl Outbox {
 
     pub(crate) fn can_send(&self) -> bool {
         self.socket.is_some()
+    }
+
+    pub(crate) async fn place_to_read(&self, session: Digest) -> Option<[OwnedSemaphorePermit; 2]> {
+        let places = async {
+            let own = self.own_reading.take(session).await?;
+            let place = self.reading.clone().acquire_owned().await.ok()?;
+            Some([own, place])
+        };
+        let places = timeout(READ_TURN_WITHIN, places).await.ok().flatten();
+        if places.is_none() {
+            tracing::warn!("too many letters are read from browsers at once");
+        }
+        places
     }
 
     pub(crate) async fn enter(
