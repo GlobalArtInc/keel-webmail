@@ -69,6 +69,10 @@ fn is_invisible(mark: char) -> bool {
     matches!(mark, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
 }
 
+pub(crate) fn is_hidden(mark: char) -> bool {
+    turns(mark) || is_invisible(mark)
+}
+
 fn tidy(text: &str, most: usize) -> String {
     let text: String = text.chars().filter(|mark| !turns(*mark)).collect();
     let words = text.split(|mark: char| mark.is_whitespace() || mark.is_control());

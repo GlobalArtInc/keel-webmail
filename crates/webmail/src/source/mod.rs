@@ -17,7 +17,7 @@ pub(crate) use imap::Imap;
 #[cfg(fuzzing)]
 pub(crate) use imap::quoted;
 pub(crate) use places::{Place, Places, wait};
-pub(crate) use text::TextPart;
+pub(crate) use text::{TextPart, is_hidden};
 
 pub(crate) const PAGE: u32 = 50;
 

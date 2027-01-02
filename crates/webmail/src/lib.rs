@@ -1,4 +1,5 @@
 mod address;
+mod body;
 mod browsers;
 mod checks;
 mod config;

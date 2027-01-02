@@ -11,16 +11,19 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ammonia = { workspace = true }
 async-imap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 encodify = { workspace = true }
 futures-util = { workspace = true }
+html5ever = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 log = { workspace = true }
 mail-parser = { workspace = true }
+percent-encoding = { workspace = true }
 ring = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
@@ -31,6 +34,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
