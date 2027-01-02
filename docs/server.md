@@ -36,6 +36,8 @@ only the group of the server in front may open it. With `base_path` the path is 
 
 The headers of a request have 15 seconds to arrive. A connection that is kept open without a request
 is closed after the same time. The answer to a request begins within 30 seconds, or it is `too_slow`.
+A connection that takes nothing of its answer for a minute is closed, so a reader that stopped does not
+keep one of the places of `http_connections`.
 
 ## The mail server
 
@@ -101,7 +103,8 @@ Every failure is a `Failure` with a `code`.
 - `folder_changed`: `before` or `uidValidity` belongs to a folder that was made anew since. Start from
   its end again.
 - `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
-  256, or half of `http_connections` when that is less.
+  256, or half of `http_connections` when that is less. For `letter/part` and `letter/raw`: 16 downloads
+  of the session or 48 of the mailbox are open, and none of them ended within 20 seconds.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -176,18 +179,25 @@ policy of the page, and its `sandbox` without `allow-scripts`.
 - **Cleaning** keeps a list of tags and attributes and drops everything else. There are no scripts,
   styles of a page, forms, frames, drawings, media, `id` and `class`. In `style` only color, font,
   alignment, margins, borders and width are kept, as plain words, numbers and colors: no function but
-  a color, no negative length, no unit of the window. The height of `html` and `body` cannot be set,
-  since the client measures the page.
+  a color, no negative length, no unit of the window. A background is a color and never a picture, in
+  `bgcolor` as well. The height of `html` and `body` cannot be set, since the client measures the page.
 - **Links** lead to `http`, `https` and `mailto` only, and open apart without a referrer. When the text
-  of a link looks like an address and the link leads elsewhere, the real one stands next to it.
+  of a link names an address and the link leads elsewhere, the real one stands next to it, its end when
+  it is long. What is compared is what a person sees: the words that stand instead of a picture count,
+  marks without a width do not, and neither does text that is smaller than the text around it. A name
+  of a host with letters outside of ASCII is always told, as `xn--`, since it may look like another.
 - **Pictures** come only from the letter itself (`cid:`), through `letter/part`. Those from the internet
-  are left out, and `hasRemotePictures` says so.
-- **Limits** hold before the cleaning: 3 MiB of the encoded part, 1 MiB of text, 20 000 nodes, 200
-  levels. Nodes and levels are counted by a parser that keeps no text and is stopped between steps of
-  256 bytes, because a short text can unfold into millions of nodes. Counting may take half a second and
-  the whole work 2 seconds, in a thread of its own, four letters at one time. A letter over a limit is
-  shown as its text without markup, and `isReduced` says so. It is also `true`, with an empty page, when
-  the structure of the letter cannot be read.
+  are left out, and `hasRemotePictures` says so. A part of another type than the pictures below stays
+  among the attachments, though the text refers to it.
+- **Limits** hold before each of the two passes of the cleaner: 3 MiB of the encoded part, 1 MiB of
+  text, 20 000 nodes, 200 levels, 4 MiB of attributes. They are counted by a parser that builds the same
+  tree and keeps no text, because a short text can unfold into millions of nodes or repeat one attribute
+  in each of them. Reading takes no more than a second and is stopped there, the whole work 2 seconds,
+  in a thread of its own.
+- **Turns**: four letters are cleaned at one time and one of each mailbox, so a mailbox full of hostile
+  letters does not hold up the others. A letter waits 2 seconds for its turn.
+- A letter over a limit, or without a turn, is shown as its text without markup, and `isReduced` says
+  so. It is also `true`, with an empty page, when the structure of the letter cannot be read.
 - The cleaning ends with the cleaner: the addresses next to links are added before its last pass, so
   nothing is added to what it let through.
 
@@ -204,9 +214,10 @@ page of this origin. With `picture=true` a part is answered with the type of a p
 bytes are those of PNG, JPEG, GIF, WebP or AVIF, and is `not_found` otherwise. SVG is none of them.
 
 A part is read from the mail server and passed on in pieces of 256 KiB, and the next piece is asked for
-when the browser took the last one. A download therefore holds well under 1 MiB of memory and needs no
-limit of its own: it is never longer than the letter the mail server took in. Between pieces it holds no
-connection to the mail server, and it ends with the session. When it breaks off, so does the
+when the browser took the last one. A download therefore holds well under 1 MiB of memory and its length
+needs no limit: it is never longer than the letter the mail server took in. Their number has one, see
+`too_many_streams`. Between pieces a download holds no connection to the mail server, and it ends with
+the session. When it breaks off, so does the
 connection: a cut file is never told to be whole. The 30 seconds for an answer are counted until its
 first bytes, then for each piece anew.
 
