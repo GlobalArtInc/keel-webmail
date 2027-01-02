@@ -16,7 +16,7 @@ the start, and the message names it.
 | `socket` | required | The HTTP socket the client listens on, mode `0660`. Its directory must exist. |
 | `imap_socket` | required | The unix socket of the IMAP server. |
 | `smtp_socket` | none | The unix socket of the mail server that takes letters, see [Sending](#sending). Without it the client only reads. |
-| `state_dir` | required | Sessions, known browsers and the numbers of sent letters, `0700`. One process at a time works with it. |
+| `state_dir` | required | Sessions, known browsers, the numbers of sent letters, and the files and letters on their way, `0700`. One process at a time works with it. Files need room, see [Files of a letter](#files-of-a-letter). |
 | `base_path` | `/` | The path the client lives under, such as `/webmail`. |
 | `limits.failures_per_address` | `20` | Failed sign-ins in ten minutes from one address before it has to wait. |
 | `limits.failures_per_mailbox` | `10` | The same for one mailbox. |
@@ -125,7 +125,9 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/letter/raw?folder=&uidValidity=&uid=` | none | `200` with the whole letter as it was sent |
 | `GET m/{box}/letter/text?folder=&uidValidity=&uid=` | none | `200` with `Quote`: the text to quote, of HTML only the words, at most 64 KiB; `isCut` says that there was more |
 | `POST m/{box}/send` | `Send`, up to 512 KiB | `200` with `Sent`, see [Sending](#sending) |
-| `POST m/{box}/uploads` and below it | `NewUpload` | `no_sending`: files are not taken yet |
+| `POST m/{box}/uploads` | `NewUpload` | `200` with `Upload`, see [Files of a letter](#files-of-a-letter) |
+| `POST m/{box}/uploads/{upload}?from=` | bytes, up to 512 KiB | `200` with `Upload`: `received` bytes are there |
+| `POST m/{box}/uploads/{upload}/remove` | none | `204`, also when it is gone already |
 | `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
@@ -142,16 +144,19 @@ Every failure is a `Failure` with a `code`.
   its end again.
 - `too_many_streams`: the session listens to 5 streams already, or the program serves as many as it may:
   256, or half of `http_connections` when that is less. For `letter/part` and `letter/raw`: 16 downloads
-  of the session or 48 of the mailbox are open, and none of them ended within 20 seconds.
+  of the session or 48 of the mailbox are open, and none of them ended within 20 seconds. For a piece of
+  an upload: 2 of the session or 16 of the program are being read, and none of them ended within 5 seconds.
 - `no_sending`: there is no `smtp_socket`. `canSend` of `Me` says so beforehand.
 - `recipients_refused`: `recipients` names the addresses that are none or that the mail server refused
   for good, at most 10 of the latter. Nobody got the letter.
 - `letter_refused`: the mail server refused the letter or its sender for good.
-- `letter_too_large`: the letter is larger than the mail server takes, or the request than 512 KiB.
+- `letter_too_large`: the letter is larger than the mail server takes, or the request than 512 KiB, or
+  its files are more than 20 or more than 35 000 000 bytes.
 - `try_later`: the mail server refused for now, a limit of letters in an hour for example, or too many
   letters wait already or are being read from browsers.
-- `upload_gone`: a file of the letter is not there.
-- `no_room` and `original_gone` belong to files and are not answered yet.
+- `upload_gone`: there is no such upload in this session, or there is no more. Send the file again.
+- `no_room`: there is no room for another file or for the letter.
+- `original_gone`: the letter whose files are passed on, or one of them, is not there.
 - `signed_out`: there is no session, or there is no more. The cookie is removed only when the browser
   brought exactly one and its session is dead.
 
@@ -332,8 +337,8 @@ same number until the outcome is known. A letter is never sent twice for one num
 | `sent_without_copy` | It took the letter, and there is no copy: no folder, no room, or no answer in a minute. |
 | `unknown` | The connection or the program broke off after the end of the letter and before the answer. |
 
-`recipients_refused`, `letter_refused`, `letter_too_large`, `upload_gone` and `mail_unavailable` mean that
-the letter did not go, and so does `try_later`, unless an earlier request with the same number is still
+`recipients_refused`, `letter_refused`, `letter_too_large`, `upload_gone`, `original_gone`, `no_room` and
+`mail_unavailable` mean that the letter did not go, and so does `try_later`, unless an earlier request with the same number is still
 without an outcome, see the limits below. Such a failure is not remembered, so the letter may be corrected
 and sent with the same number. Any other failure says nothing about it: after `signed_out`, for example,
 sign in again and repeat the request. `unknown` stays `unknown`:
@@ -352,12 +357,42 @@ number. A request that is broken off does not stop the letter.
   it refuses one of them, nobody gets the letter. The domain may have letters outside of ASCII, the part
   before the `@` may not. `bcc` is not in the letter, only in the copy.
 - **An answer** (`answers` with `reply`) gets `In-Reply-To` and `References` from the letter it names, and
-  goes without them when that letter is gone. After the copy the letter is flagged as answered, or as
+  goes without them when that letter is gone. When the mail server says nothing about it for 30 seconds, the
+  letter does not go and the answer is `mail_unavailable`. After the copy the letter is flagged as answered, or as
   forwarded, if that can be done.
 - **Limits**: 1000 characters of the subject and of a name. 4 letters are handed over at one time and one
   of each mailbox; with those that wait there are up to 32, and 8 of a mailbox. 16 requests are read at
   one time and 2 of each session; a further one waits for 5 seconds and is `try_later`. That answer is
   given before its number is known, so it says nothing about an earlier request with the same number.
+
+### Files of a letter
+
+A file is uploaded before the letter is sent. `uploads` with its name, type and size gives it a number, and
+its bytes follow in pieces of up to 512 KiB, each with the place it starts at in `from`.
+
+- A piece counts when `from` is the number of bytes that are there. Any other one is passed over, and
+  `received` tells where to go on; so does a piece without bytes. A piece that broke off did not count. One
+  that goes beyond the size is `bad_request`.
+- `uploads` of `Send` names up to 20 whole files; one that is not whole is `bad_request`. A letter that
+  went takes them with it. After any failure, and after `unknown`, they stay for the next try.
+- A number is good only in the session it was given to. An upload is gone 6 hours after it was last asked
+  for, when its session ends, and when the program does. The room of one whose time or session ran out
+  by itself is free within 10 minutes.
+- The bytes lie in `uploads/` in files without a name, so nothing is left of them after the program. The
+  name is kept in memory, cleaned as the names of downloads are. A type that is not two plain words, and
+  `message/*` and `multipart/*`, become `application/octet-stream`.
+- **Passing on** (`answers` with `forward`): `parts` names files of that letter as `Contents` does. They
+  are read from the mail server when the letter is sent, and count together with the uploads, by their
+  real bytes. A text keeps the charset it came with, if that is one word of letters, digits, `-` and `_`;
+  `us-ascii` is left out, since it is the default.
+- **Limits**: 20 files and 35 000 000 bytes in a letter, which grow to 47.9 MB in it, so the mail server has
+  to take letters of 50 MB. 40 files and 70 000 000 bytes of a mailbox, 1 000 000 000 of the program, and
+  500 000 000 have to stay free on the disk after them; the size that was told counts from the beginning.
+  What stays free is for the letters themselves: 4 at a time, with the files they pass on.
+  The program holds 1024 uploads at most, empty ones too, and a further one is `no_room`. Each of them is an
+  open file, so the service needs a limit of open files well above that (`LimitNOFILE` of systemd).
+- **Memory**: neither a file nor a letter is held in memory. What is read from browsers at one time is 16
+  letters and 16 pieces of 512 KiB, and a letter on its way takes buffers of up to 256 KiB.
 
 When the program is told to stop, it waits up to 15 seconds for the letters on their way, after the up to
 10 seconds for the requests.

@@ -1,9 +1,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
 use crate::secret::Digest;
+
+const READ_AT_ONCE: usize = 16;
+const READ_AT_ONCE_PER_SESSION: usize = 2;
+const READ_TURN_WITHIN: Duration = Duration::from_secs(5);
+
+pub(crate) type Places = [OwnedSemaphorePermit; 2];
 
 pub(crate) struct Shares {
     each: usize,
@@ -32,12 +40,35 @@ impl Shares {
     }
 }
 
+pub(crate) struct Readers {
+    places: Arc<Semaphore>,
+    own: Shares,
+}
+
+impl Readers {
+    pub(crate) fn new() -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(READ_AT_ONCE)),
+            own: Shares::new(READ_AT_ONCE_PER_SESSION),
+        }
+    }
+
+    pub(crate) async fn take(&self, session: Digest) -> Option<Places> {
+        let places = async {
+            let own = self.own.take(session).await?;
+            let place = self.places.clone().acquire_owned().await.ok()?;
+            Some([own, place])
+        };
+        let places = timeout(READ_TURN_WITHIN, places).await.ok().flatten();
+        if places.is_none() {
+            tracing::warn!("too many letters and files are read from browsers at once");
+        }
+        places
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use tokio::time::timeout;
-
     use super::*;
     use crate::address::Address;
 

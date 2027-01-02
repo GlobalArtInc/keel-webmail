@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, ErrorKind};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::address;
 use crate::body::Body;
 use crate::letter::{AnswerKind, Draft};
-use crate::secret::{Secret, Token};
+use crate::secret::{Digest, Secret, Token};
 use crate::source::{
     Action, Difference, Flagged, Folder, FolderName, Letter, Mark, Opened, Order, Page, Person,
     Which,
 };
+use crate::uploads::key;
 
 const LETTERS_MAX: usize = 500;
 const RECIPIENTS_MAX: usize = 100;
@@ -279,21 +280,25 @@ impl Send {
         (1..=RECIPIENTS_MAX).contains(&people.clone().count())
             && people.clone().all(|one| is_short(&one.name))
             && is_short(&self.subject)
-            && self.uploads.len() <= FILES_MAX
-            && self
-                .uploads
-                .iter()
-                .all(|one| Token::<16>::parse(one).is_some())
     }
 
     pub(crate) fn draft(self) -> Result<Draft, Failure> {
         let is_within = self.is_within();
         let number = Token::parse(&self.number).filter(|_| is_within);
         let number = number.ok_or(Code::BadRequest)?;
-        let answers = match self.answers {
-            Some(answers) => Some(answers.read().ok_or(Code::BadRequest)?),
-            None => None,
+        let (answers, parts) = match self.answers {
+            Some(answers) => answers.read().ok_or(Code::BadRequest)?,
+            None => (None, Vec::new()),
         };
+        if self.uploads.len() + parts.len() > FILES_MAX {
+            return Err(Code::LetterTooLarge.into());
+        }
+        let uploads: Option<Vec<Digest>> = self.uploads.iter().map(|one| key(one)).collect();
+        let uploads = uploads.filter(|uploads| !has_twice(uploads));
+        let uploads = uploads.ok_or(Code::BadRequest)?;
+        if has_twice(&parts) {
+            return Err(Code::BadRequest.into());
+        }
         let mut wrong = Vec::new();
         let [to, cc, bcc] = [self.to, self.cc, self.bcc].map(|people| {
             let parsed = people.into_iter().filter_map(|one| {
@@ -316,19 +321,29 @@ impl Send {
             subject: self.subject,
             text: self.text,
             answers,
-            has_files: !self.uploads.is_empty(),
+            uploads,
+            parts,
         })
     }
 }
 
+fn has_twice<T: PartialEq>(all: &[T]) -> bool {
+    let mut all = all.iter().enumerate();
+    let rest = all.clone();
+    all.any(|(at, one)| rest.clone().skip(at + 1).any(|(_, other)| other == one))
+}
+
+type Answered = Option<(AnswerKind, Which)>;
+
 impl Answers {
-    fn read(self) -> Option<(AnswerKind, Which)> {
+    fn read(self) -> Option<(Answered, Vec<String>)> {
         let which = Which {
             folder: FolderName::parse(&self.folder)?,
             uid_validity: self.uid_validity,
             uid: self.uid.get(),
         };
-        self.parts.is_empty().then_some((self.kind, which))
+        let is_fit = self.kind == AnswerKind::Forward || self.parts.is_empty();
+        is_fit.then_some((Some((self.kind, which)), self.parts))
     }
 }
 
@@ -349,19 +364,18 @@ pub(crate) struct Sent {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(dead_code, reason = "files are not taken yet")]
 pub(crate) struct NewUpload {
-    name: String,
+    pub(crate) name: String,
     #[serde(rename = "type")]
-    kind: String,
-    size: u32,
+    pub(crate) kind: String,
+    pub(crate) size: u32,
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Upload {
-    upload: String,
-    received: u32,
+    pub(crate) upload: String,
+    pub(crate) received: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -385,10 +399,8 @@ pub(crate) enum Code {
     LetterRefused,
     LetterTooLarge,
     TryLater,
-    #[expect(dead_code, reason = "files are not taken yet")]
     NoRoom,
     UploadGone,
-    #[expect(dead_code, reason = "files are not taken yet")]
     OriginalGone,
     Internal,
 }
@@ -415,6 +427,16 @@ impl Failure {
         Self {
             recipients: Some(addresses),
             ..Self::from(Code::RecipientsRefused)
+        }
+    }
+
+    pub(crate) fn of_files(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                tracing::error!(%error, "there is no room for the files of letters");
+                Code::NoRoom.into()
+            }
+            _ => error.into(),
         }
     }
 

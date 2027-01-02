@@ -23,6 +23,7 @@ mod source;
 mod store;
 mod submit;
 mod unpack;
+mod uploads;
 mod watches;
 
 const _: () = assert!((log::STATIC_MAX_LEVEL as usize) < (log::LevelFilter::Trace as usize));

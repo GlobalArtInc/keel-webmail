@@ -21,6 +21,7 @@ use crate::page::has_page;
 use crate::session::{Sessions, system_clock};
 use crate::socket;
 use crate::source::Imap;
+use crate::uploads::Uploads;
 use crate::watches::Watches;
 
 const SWEEP_EVERY: Duration = Duration::from_mins(10);
@@ -81,6 +82,8 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
     let sessions = Arc::new(sessions.map_err(unusable)?);
     let browsers = Browsers::open(config.state_dir.join("devices"), clock.clone());
     let browsers = Arc::new(browsers.map_err(unusable)?);
+    let uploads = Uploads::open(&config.state_dir, sessions.clone(), clock.clone());
+    let uploads = Arc::new(uploads.map_err(unusable)?);
     let outbox = Outbox::open(&config.state_dir, config.smtp_socket, clock);
     let outbox = Arc::new(outbox.map_err(unusable)?);
     let mut terminate = signal(SignalKind::terminate()).map_err(RunError::Signals)?;
@@ -108,6 +111,7 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
         connections.clone(),
         sessions.clone(),
         checks,
+        uploads.clone(),
         streams,
     ));
     let app = App::new(
@@ -119,7 +123,7 @@ pub async fn run(config: Config, cleaner: Cleaner) -> Result<(), RunError> {
         watches.clone(),
         outbox.clone(),
     );
-    let sweeper = tokio::spawn(sweep(sessions, browsers, outbox.clone()));
+    let sweeper = tokio::spawn(sweep(sessions, browsers, outbox.clone(), uploads));
     let parter = tokio::spawn(part_with_idle(connections, watches.clone()));
     tracing::info!(socket = %config.socket.display(), "listening");
     let served = listen(
@@ -171,17 +175,24 @@ fn alone(state: &Path) -> Result<File, RunError> {
     }
 }
 
-async fn sweep(sessions: Arc<Sessions>, browsers: Arc<Browsers>, outbox: Arc<Outbox>) {
+async fn sweep(
+    sessions: Arc<Sessions>,
+    browsers: Arc<Browsers>,
+    outbox: Arc<Outbox>,
+    uploads: Arc<Uploads>,
+) {
     let mut turns = interval(SWEEP_EVERY);
     turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         turns.tick().await;
         let (sessions, browsers) = (sessions.clone(), browsers.clone());
-        let outbox = outbox.clone();
+        let (outbox, uploads) = (outbox.clone(), uploads.clone());
         let swept = tokio::task::spawn_blocking(move || {
             let ended = sessions.sweep();
-            browsers.sweep()?;
-            outbox.sweep()?;
+            let (known, sent, files) = (browsers.sweep(), outbox.sweep(), uploads.sweep());
+            known?;
+            sent?;
+            files?;
             ended
         })
         .await;

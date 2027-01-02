@@ -10,7 +10,7 @@ use axum::http::header::{CONTENT_SECURITY_POLICY, SET_COOKIE};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use futures_util::stream::pending;
-use mail_parser::Encoding;
+use mail_parser::{Encoding, MessageParser};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -19,8 +19,8 @@ use tower::ServiceExt;
 use super::*;
 use crate::body::Cleaner;
 use crate::config::Limits;
-use crate::letter::Composed;
 use crate::letter::testing::whole;
+use crate::letter::{Composed, FILES_BYTES_MAX};
 use crate::secret::Token;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
@@ -39,6 +39,7 @@ struct Server {
     is_stuck: Mutex<bool>,
     is_slow: Mutex<bool>,
     is_cut: Mutex<bool>,
+    is_silent: Mutex<bool>,
     asked: AtomicUsize,
     open: AtomicUsize,
     orders: Mutex<Vec<Order>>,
@@ -111,6 +112,7 @@ fn listed(path: &str, name: &str, kind: &str) -> Part {
         path: path.to_owned(),
         name: name.to_owned(),
         kind: kind.to_owned(),
+        charset: String::new(),
         size: 8,
         encoding: Encoding::Base64,
         id: (path == "2").then(|| "logo@example.org".to_owned()),
@@ -225,6 +227,14 @@ impl Mailbox for Opened {
                 ],
                 ..Default::default()
             }),
+            (9, 11, Detail::Whole) => Ok(crate::source::Opened {
+                uid: 11,
+                parts: vec![Part {
+                    charset: "windows-1251".to_owned(),
+                    ..listed("4", "Письмо.txt", "text/plain")
+                }],
+                ..Default::default()
+            }),
             (9, 6, Detail::Whole) => Err(Refusal::Unreadable),
             (9, 6, Detail::Bounded) => Ok(crate::source::Opened {
                 uid: 6,
@@ -242,6 +252,7 @@ impl Mailbox for Opened {
             ("1", ..) => Ok(b"<b>Hi</b> https://example.org".to_vec()),
             ("2", ..) => Ok(b"iVBORw0KGgo=".to_vec()),
             ("3", ..) => Ok(b"PHN2Zz4=".to_vec()),
+            ("4", ..) => Ok(b"z/Do4uXy".to_vec()),
             ("", 7 | 8, 0) => Ok(vec![b'a'; PIECE]),
             ("", 4, from) if from < 3 * PIECE as u32 => Ok(vec![b'a'; PIECE]),
             ("", 4 | 7, _) => Ok(b"end".to_vec()),
@@ -260,6 +271,9 @@ impl Mailbox for Opened {
 
     async fn thread(&mut self, which: &Which) -> Result<Vec<u8>, Refusal> {
         self.still()?;
+        if *self.server.is_silent.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         match which.uid {
             7 => Ok(b"Message-ID: <7@example.org>\r\n\r\n".to_vec()),
             _ => Err(Refusal::NoLetter),
@@ -351,6 +365,7 @@ struct Site {
     time: Arc<AtomicU64>,
     server: Arc<Server>,
     outbox: Arc<Outbox>,
+    uploads: Arc<Uploads>,
     router: Router,
     base: &'static str,
     host: &'static str,
@@ -409,7 +424,15 @@ impl Site {
         let sessions = Sessions::open(home.path().join("s"), clock.clone());
         let sessions = Arc::new(sessions.unwrap());
         let checks = Arc::new(Checks::new(connections.clone(), Duration::from_secs(30)));
-        let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
+        let uploads = Uploads::open(home.path(), sessions.clone(), clock.clone());
+        let uploads = Arc::new(uploads.unwrap());
+        let watches = Watches::new(
+            connections.clone(),
+            sessions.clone(),
+            checks.clone(),
+            uploads.clone(),
+            256,
+        );
         let socket = smtp.map(|smtp| smtp.socket.clone());
         let mut outbox = Outbox::open(home.path(), socket, clock.clone()).unwrap();
         outbox.patience = Duration::from_secs(1);
@@ -429,6 +452,7 @@ impl Site {
             time,
             server,
             outbox,
+            uploads,
             router: router(app),
             base: if base == "/" { "" } else { base },
             host,
@@ -500,6 +524,33 @@ impl Site {
         let request = self.change(&path).header("cookie", jar);
         self.send(request.body(body.to_string().into()).unwrap())
             .await
+    }
+
+    async fn declare(&self, own: &str, jar: &str, name: &str, size: usize) -> Answer {
+        let body = json!({ "name": name, "type": "text/csv", "size": size }).to_string();
+        let path = format!("{own}/uploads");
+        let request = self.change(&path).header("cookie", jar);
+        self.send(request.body(body.into()).unwrap()).await
+    }
+
+    async fn piece(&self, upload: &str, jar: &str, from: usize, piece: &[u8]) -> Answer {
+        let path = format!("{upload}?from={from}");
+        let request = self.change(&path).header("cookie", jar);
+        self.send(request.body(piece.to_vec().into()).unwrap())
+            .await
+    }
+
+    async fn upload(&self, own: &str, jar: &str, name: &str, bytes: &[u8]) -> String {
+        let answer = self.declare(own, jar, name, bytes.len()).await;
+        let number = answer.body["upload"].as_str().unwrap();
+        let path = format!("{own}/uploads/{number}");
+        let mut received = 0;
+        for piece in bytes.chunks(PIECE_MAX) {
+            let answer = self.piece(&path, jar, received, piece).await;
+            received += piece.len();
+            assert_eq!(answer.body["received"], received);
+        }
+        number.to_owned()
     }
 
     async fn post(&self, path: &str, jar: &str) -> Answer {
@@ -1578,6 +1629,23 @@ async fn an_answer_to_a_letter_that_is_gone_goes_without_its_thread() {
     assert!(!smtp.letters.lock().unwrap()[0].contains("In-Reply-To"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_mail_server_that_falls_silent_about_a_thread_holds_no_letter() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let mut letter = to_boris();
+    letter["answers"] = json!({ "kind": "reply", "folder": "INBOX", "uidValidity": 9, "uid": 7 });
+    *site.server.is_silent.lock().unwrap() = true;
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENDING);
+    sleep(Duration::from_millis(28_500)).await;
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), AWAY);
+    assert!(smtp.commands.lock().unwrap().is_empty());
+    *site.server.is_silent.lock().unwrap() = false;
+    tokio::time::resume();
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert!(smtp.letters.lock().unwrap()[0].contains("\r\nIn-Reply-To: <7@example.org>\r\n"));
+}
+
 #[tokio::test]
 async fn a_letter_that_was_lost_after_its_end_is_never_sent_again() {
     let (site, smtp) = Site::sending();
@@ -1814,4 +1882,247 @@ async fn the_words_of_a_letter_are_given_to_be_quoted() {
     let text = answer.body["text"].as_str().unwrap();
     assert!(text.contains("Hi") && !text.contains("alert"));
     assert_eq!(answer.body["isCut"], false);
+}
+
+const UPLOAD_GONE: (u16, &str) = (410, "upload_gone");
+const NO_ROOM: (u16, &str) = (507, "no_room");
+const BAD: (u16, &str) = (400, "bad_request");
+
+fn files_of(letter: &str) -> Vec<(String, String, Vec<u8>)> {
+    let read = MessageParser::new().parse(letter.as_bytes()).unwrap();
+    let files = read.attachments().map(|part| {
+        let kind = part.content_type().unwrap();
+        (
+            part.attachment_name().unwrap().to_owned(),
+            format!("{}/{}", kind.ctype(), kind.subtype().unwrap()),
+            part.decoded().into_owned(),
+        )
+    });
+    files.collect()
+}
+
+#[tokio::test]
+async fn a_file_is_taken_by_pieces_and_goes_with_its_letter() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let bytes = vec![b'x'; PIECE_MAX + 10];
+    let declared = site.declare(&own, &jar, "../Смета.csv", bytes.len()).await;
+    assert_eq!(declared.body["received"], 0);
+    let number = declared.body["upload"].as_str().unwrap();
+    let path = format!("{own}/uploads/{number}");
+    let mut letter = to_boris();
+    letter["uploads"] = json!([number]);
+    for (from, piece, received) in [
+        (1, &bytes[..5], 0),
+        (0, &bytes[..PIECE_MAX], PIECE_MAX),
+        (0, &bytes[..PIECE_MAX], PIECE_MAX),
+        (7, &[], PIECE_MAX),
+    ] {
+        let answer = site.piece(&path, &jar, from, piece).await;
+        assert_eq!(
+            (answer.status, &answer.body["received"]),
+            (200, &json!(received))
+        );
+        assert_eq!(answer.body["upload"], number);
+    }
+    for (from, piece) in [(PIECE_MAX, &bytes[..11]), (PIECE_MAX, &bytes[..])] {
+        assert_eq!(site.piece(&path, &jar, from, piece).await.code(), BAD);
+    }
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), BAD);
+    let rest = &bytes[PIECE_MAX..];
+    let answer = site.piece(&path, &jar, PIECE_MAX, rest).await;
+    assert_eq!(answer.body["received"], bytes.len());
+    smtp.answer(|command| match command {
+        "DATA" => Some("451 4.7.1 later"),
+        _ => usual(command),
+    });
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), TRY_LATER);
+    smtp.answer(usual);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap()[0].clone();
+    let file = ("Смета.csv".to_owned(), "text/csv".to_owned(), bytes);
+    assert!(files_of(&sent) == [file]);
+    assert_eq!(site.piece(&path, &jar, 0, &[]).await.code(), UPLOAD_GONE);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let site = site.restarted(&smtp);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    assert_eq!(smtp.letters.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_belongs_to_its_session_and_goes_with_it() {
+    let (site, _smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let (other_jar, other) = site.enter().await;
+    let number = site.upload(&own, &jar, "a.csv", b"bytes").await;
+    let theirs = format!("{other}/uploads/{number}");
+    let path = format!("{own}/uploads/{number}");
+    let answer = site.piece(&theirs, &other_jar, 0, b"evil").await;
+    assert_eq!(answer.code(), UPLOAD_GONE);
+    let mut letter = to_boris();
+    letter["uploads"] = json!([number]);
+    let answer = site.mail(&other, &other_jar, &letter).await;
+    assert_eq!(state(&answer), UPLOAD_GONE);
+    let removed = site.post(&format!("{theirs}/remove"), &other_jar).await;
+    assert_eq!(removed.status, 204);
+    assert_eq!(site.piece(&path, &jar, 0, &[]).await.status, 200);
+    for _ in 0..2 {
+        let removed = site.post(&format!("{path}/remove"), &jar).await;
+        assert_eq!(removed.status, 204);
+    }
+    assert_eq!(site.piece(&path, &jar, 0, &[]).await.code(), UPLOAD_GONE);
+}
+
+#[tokio::test]
+async fn room_is_taken_by_the_size_that_was_told_until_the_session_ends() {
+    let (site, _smtp) = Site::sending();
+    let whole = usize::try_from(FILES_BYTES_MAX).unwrap();
+    let (mut jar, mut own) = site.enter().await;
+    for leave in ["/api/sign-out", "/api/sign-out-everywhere", "/api/sign-out"] {
+        let large = site.declare(&own, &jar, "a", whole + 1).await;
+        assert_eq!(large.code(), (413, "letter_too_large"));
+        for _ in 0..2 {
+            assert_eq!(site.declare(&own, &jar, "a", whole).await.status, 200);
+        }
+        assert_eq!(site.declare(&own, &jar, "a", 1).await.code(), NO_ROOM);
+        assert_eq!(site.post(leave, &jar).await.status, 204);
+        (jar, own) = site.enter().await;
+    }
+    assert_eq!(site.declare(&own, &jar, "a", whole).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_file_nobody_asks_about_is_gone_after_six_hours() {
+    let (site, _smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let whole = usize::try_from(FILES_BYTES_MAX).unwrap();
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let answer = site.declare(&own, &jar, "a", whole).await;
+        let number = answer.body["upload"].as_str().unwrap();
+        paths.push(format!("{own}/uploads/{number}"));
+    }
+    for _ in 0..2 {
+        site.time.fetch_add(5 * 60 * 60, Ordering::SeqCst);
+        assert_eq!(site.piece(&paths[0], &jar, 0, &[]).await.status, 200);
+    }
+    let gone = site.piece(&paths[1], &jar, 0, &[]).await;
+    assert_eq!(gone.code(), UPLOAD_GONE);
+    assert_eq!(site.declare(&own, &jar, "a", 1).await.code(), NO_ROOM);
+    site.uploads.sweep().unwrap();
+    assert_eq!(site.declare(&own, &jar, "a", 1).await.status, 200);
+    std::fs::remove_dir_all(site.home.path().join("s")).unwrap();
+    std::fs::create_dir(site.home.path().join("s")).unwrap();
+    site.uploads.sweep().unwrap();
+    let (jar, own) = site.enter().await;
+    for _ in 0..2 {
+        assert_eq!(site.declare(&own, &jar, "a", whole).await.status, 200);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_has_two_pieces_read_at_once_and_a_strange_number_none() {
+    let (site, _smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let number = site.upload(&own, &jar, "a.csv", b"bytes").await;
+    let path = format!("{own}/uploads/{number}");
+    let unfinished = |path: &str| {
+        let request = site.change(&format!("{path}?from=0"));
+        let body = Body::from_stream(pending::<Result<Vec<u8>, std::io::Error>>());
+        let request = request.header("cookie", &jar).body(body).unwrap();
+        tokio::spawn(site.router.clone().oneshot(request))
+    };
+    for _ in 0..2 {
+        drop(unfinished(&path));
+    }
+    sleep(Duration::from_secs(1)).await;
+    let refused = site.piece(&path, &jar, 0, &[]).await;
+    assert_eq!(refused.code(), (429, "too_many_streams"));
+    let strange = unfinished(&format!("{own}/uploads/{}", fresh_number()));
+    let strange = timeout(Duration::from_secs(1), strange).await;
+    assert_eq!(strange.unwrap().unwrap().unwrap().status(), 410);
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(site.piece(&path, &jar, 0, &[]).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_letter_is_passed_on_with_the_files_that_were_chosen() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let number = site.upload(&own, &jar, "own.csv", b"own").await;
+    let passed = |uid: u32, kind: &str, parts: &[&str]| {
+        let mut letter = to_boris();
+        letter["uploads"] = json!([number]);
+        letter["answers"] = json!({
+            "kind": kind, "folder": "INBOX", "uidValidity": 9, "uid": uid, "parts": parts,
+        });
+        letter
+    };
+    let gone = (409, "original_gone");
+    let twenty: Vec<_> = (1..=20).map(|part| part.to_string()).collect();
+    let twenty: Vec<_> = twenty.iter().map(String::as_str).collect();
+    for (letter, wanted) in [
+        (passed(7, "forward", &["2", "4"]), gone),
+        (passed(7, "forward", &["1"]), gone),
+        (passed(5, "forward", &["2"]), gone),
+        (passed(7, "reply", &["2"]), BAD),
+        (passed(7, "forward", &["2", "2"]), BAD),
+        (passed(7, "forward", &twenty), (413, "letter_too_large")),
+    ] {
+        assert_eq!(state(&site.mail(&own, &jar, &letter).await), wanted);
+    }
+    assert!(smtp.commands.lock().unwrap().is_empty());
+    let letter = passed(7, "forward", &["3", "2"]);
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap()[0].clone();
+    assert!(!sent.contains("In-Reply-To"));
+    let file =
+        |name: &str, kind: &str, bytes: &[u8]| (name.to_owned(), kind.to_owned(), bytes.to_vec());
+    let wanted = [
+        file("Отчёт.svg", "image/svg+xml", b"<svg>"),
+        file("logo.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        file("own.csv", "text/csv", b"own"),
+    ];
+    assert_eq!(files_of(&sent), wanted);
+    let orders = site.server.orders.lock().unwrap().clone();
+    let marked = Action::Mark {
+        add: vec![Mark::Forwarded],
+        remove: Vec::new(),
+    };
+    assert_eq!(orders[0].action, marked);
+}
+
+fn passed_on(uid: u32, part: &str) -> Value {
+    let mut letter = to_boris();
+    letter["answers"] = json!({
+        "kind": "forward", "folder": "INBOX", "uidValidity": 9, "uid": uid, "parts": [part],
+    });
+    letter
+}
+
+#[tokio::test]
+async fn a_text_that_is_passed_on_keeps_its_charset() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let letter = passed_on(11, "4");
+    assert_eq!(state(&site.mail(&own, &jar, &letter).await), SENT);
+    let sent = smtp.letters.lock().unwrap()[0].clone();
+    let read = MessageParser::new().parse(sent.as_bytes()).unwrap();
+    let text = read.attachments().next().unwrap();
+    let kind = text.content_type().unwrap();
+    assert_eq!(kind.attribute("charset"), Some("windows-1251"));
+    assert_eq!(text.text().as_deref(), Some("Привет"));
+}
+
+#[tokio::test]
+async fn files_that_are_passed_on_count_together_with_the_uploads() {
+    let (site, smtp) = Site::sending();
+    let (jar, own) = site.enter().await;
+    let whole = usize::try_from(FILES_BYTES_MAX).unwrap();
+    let number = site.upload(&own, &jar, "a", &vec![b'x'; whole - 1]).await;
+    let mut letter = passed_on(7, "3");
+    letter["uploads"] = json!([number]);
+    let answer = site.mail(&own, &jar, &letter).await;
+    assert_eq!(state(&answer), (413, "letter_too_large"));
+    assert!(smtp.commands.lock().unwrap().is_empty());
 }

@@ -14,6 +14,7 @@ use crate::queue::{News, Queue};
 use crate::secret::Digest;
 use crate::session::{Session, Sessions};
 use crate::source::{FolderName, Place, Refusal};
+use crate::uploads::Uploads;
 
 const PER_SESSION: usize = 5;
 const LINGER: Duration = Duration::from_mins(1);
@@ -111,6 +112,7 @@ pub(crate) struct Watches {
     connections: Arc<Connections>,
     sessions: Arc<Sessions>,
     checks: Arc<Checks>,
+    uploads: Arc<Uploads>,
     places: Arc<Semaphore>,
     state: Mutex<State>,
 }
@@ -156,16 +158,22 @@ impl Watches {
         self.checks.clone()
     }
 
+    pub(crate) fn uploads(&self) -> Arc<Uploads> {
+        self.uploads.clone()
+    }
+
     pub(crate) fn new(
         connections: Arc<Connections>,
         sessions: Arc<Sessions>,
         checks: Arc<Checks>,
+        uploads: Arc<Uploads>,
         most_readers: usize,
     ) -> Self {
         Self {
             connections,
             sessions,
             checks,
+            uploads,
             places: Arc::new(Semaphore::new(most_readers)),
             state: Mutex::default(),
         }
@@ -220,6 +228,7 @@ impl Watches {
 
     pub(crate) fn close(&self, session: &Digest) {
         self.connections.close(session);
+        self.uploads.close(session);
         let is_over = |watch: &mut Watch| {
             let is_own = watch.session.name == *session;
             watch.part_with(|reader| reader.session.name == *session);
@@ -236,6 +245,7 @@ impl Watches {
         self.checks.forget_mailbox(mailbox);
         let ended = self.sessions.end_all(address);
         self.connections.close_mailbox(mailbox);
+        self.uploads.close_mailbox(mailbox);
         if let Some(watch) = self.hold().watches.remove(&mailbox) {
             watch.end();
         }
@@ -407,7 +417,7 @@ mod tests {
     use super::*;
     use crate::secret::Secret;
     use crate::secret::testing::{NEW, RIGHT};
-    use crate::session::Key;
+    use crate::session::{Clock, Key};
     use crate::source::testing::Post;
 
     struct Bench {
@@ -425,11 +435,18 @@ mod tests {
             let most = NonZeroUsize::new(connections).unwrap();
             let connections = Arc::new(Connections::new(post.clone(), most));
             let time = AtomicU64::new(1_800_000_000);
-            let clock = Arc::new(move || time.load(Ordering::SeqCst));
-            let sessions = Sessions::open(home.path().to_owned(), clock).unwrap();
+            let clock: Clock = Arc::new(move || time.load(Ordering::SeqCst));
+            let sessions = Sessions::open(home.path().join("s"), clock.clone()).unwrap();
             let sessions = Arc::new(sessions);
+            let uploads = Uploads::open(home.path(), sessions.clone(), clock).unwrap();
             let checks = Arc::new(Checks::new(connections.clone(), LINGER));
-            let watches = Watches::new(connections.clone(), sessions.clone(), checks, readers);
+            let watches = Watches::new(
+                connections.clone(),
+                sessions.clone(),
+                checks,
+                Arc::new(uploads),
+                readers,
+            );
             Self {
                 _home: home,
                 post,
