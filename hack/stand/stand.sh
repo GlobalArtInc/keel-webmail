@@ -260,7 +260,7 @@ upload() {
 }
 
 with_files() {
-  jq -cn '{ uploads: $ARGS.positional }' --args "$@"
+  jq -cn '{ uploads: $ARGS.positional }' --args -- "$@"
 }
 
 passed_on() {
@@ -268,7 +268,7 @@ passed_on() {
   shift
   jq -cn --argjson page "$(body "$from")" '{ answers: {
     kind: "forward", folder: "INBOX", uidValidity: $page.uidValidity, uid: $page.letters[0].uid, parts: $ARGS.positional
-  } }' --args "$@"
+  } }' --args -- "$@"
 }
 
 same_file() {
