@@ -105,7 +105,7 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
 
   fuzz:
-    name: fuzz the names of folders
+    name: fuzz names, HTML and parts of letters
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -133,6 +133,22 @@ jobs:
           RUSTC_BOOTSTRAP: '1'
         run: cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu folder_name -- -max_total_time=60 -max_len=1100
 
+      - name: Any HTML is left without what runs, loads or sends
+        if: ${{ !cancelled() }}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          mkdir -p fuzz/corpus/letter_html
+          cp hack/stand/letters/*.html fuzz/corpus/letter_html/
+          cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu letter_html -- \
+            -max_total_time=120 -max_len=4000 -dict=fuzz/html.dict
+
+      - name: Any part of a letter is read, by pieces as at once, and its name is only a name
+        if: ${{ !cancelled() }}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu letter_parts -- -max_total_time=60 -max_len=2000
+
   stand:
     name: stand with a real Dovecot
     runs-on: ubuntu-24.04
@@ -154,7 +170,20 @@ jobs:
         run: cargo build --locked -p keel-webmail-bin
 
       - name: Sign in, read and sign out against Dovecot of Debian 13
-        run: hack/stand/run.sh target/debug/keel-webmail
+        run: hack/stand/run.sh target/debug/keel-webmail "$RUNNER_TEMP/letters"
+
+      - name: Set up the frontend toolchain
+        uses: ./.github/actions/frontend-setup
+
+      - name: Install chromium
+        working-directory: frontend
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Hostile letters run nothing and ask for nothing in a browser
+        working-directory: frontend
+        env:
+          LETTERS: ${{ runner.temp }}/letters
+        run: pnpm e2e:letters
 
   client:
     name: client, lint, unit tests and build

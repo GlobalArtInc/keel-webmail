@@ -180,6 +180,29 @@ fn named(line: &[u8], params: &BodyParams<'_>, key: &str) -> Option<String> {
     file_name(&header(name.as_bytes()))
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn names_of_any_part(name: &[u8]) -> Vec<String> {
+    use async_imap::imap_proto::{AttributeValue, Response};
+    let mut names = Vec::new();
+    for key in ["filename", "filename*", "filename*0*"] {
+        let start = format!(
+            "* 1 FETCH (UID 7 BODYSTRUCTURE (\"a\" \"b\" NIL NIL NIL \"7bit\" 1 NIL \
+             (\"attachment\" (\"{key}\" {{{}}}\r\n",
+            name.len()
+        );
+        let line = [start.as_bytes(), name, b"))))\r\n"].concat();
+        let Ok((_, Response::Fetch(_, attributes))) = Response::parse(&line) else {
+            continue;
+        };
+        for attribute in &attributes {
+            if let AttributeValue::BodyStructure(body) = attribute {
+                names.extend(parts(&line, body).1.into_iter().map(|part| part.name));
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use async_imap::imap_proto::{AttributeValue, Response};

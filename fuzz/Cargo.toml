@@ -23,3 +23,17 @@ path = "fuzz_targets/folder_name.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "letter_html"
+path = "fuzz_targets/letter_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "letter_parts"
+path = "fuzz_targets/letter_parts.rs"
+test = false
+doc = false
+bench = false

@@ -11,5 +11,6 @@ RUN sed -i 's/^!include auth-system/#&/' /etc/dovecot/conf.d/10-auth.conf
 
 COPY dovecot.conf /etc/dovecot/conf.d/90-stand.conf
 COPY stand.sh /stand/stand.sh
+COPY letters /stand/letters
 
 CMD ["/stand/stand.sh"]

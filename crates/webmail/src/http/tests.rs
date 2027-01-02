@@ -1247,7 +1247,10 @@ async fn a_question_about_one_letter_is_checked_before_it_is_asked() {
     let (jar, own) = site.enter().await;
     for way in ["letter", "letter/body", "letter/raw", "letter/part"] {
         let part = if way == "letter/part" { "&part=2" } else { "" };
-        let ask = |query: &str| site.get(&format!("{own}/{way}?{query}{part}"), &jar);
+        let ask = async |query: &str| {
+            let path = format!("{own}/{way}?{query}{part}");
+            site.get(&path, &jar).await
+        };
         for bad in [
             "",
             "folder=INBOX&uid=7",

@@ -13,8 +13,6 @@ use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
-#[cfg(fuzzing)]
-pub(crate) use clean::checking;
 pub(crate) use clean::{Picture, Pictures};
 
 use crate::source::{TextPart, whole_text};
@@ -112,6 +110,22 @@ async fn shown(written: Written, pictures: Pictures) -> Option<Body> {
     work.await.ok()
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn assert_cleans(html: &str) {
+    const ADDRESS: &str = "part?part=2";
+    let picture = Picture {
+        path: "2".to_owned(),
+        address: ADDRESS.to_owned(),
+    };
+    let pictures = Pictures::from([("a".to_owned(), picture)]);
+    let until = Instant::now() + MEASURED_WITHIN;
+    if let Some(cleaned) = clean::cleaned(html, pictures, until) {
+        clean::checking::assert_is_harmless(&cleaned.html, ADDRESS);
+    }
+    let text = plain::marked_up(html);
+    assert!(!text.contains("<script") && !text.contains("<img"));
+}
+
 fn page(body: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
@@ -135,16 +149,16 @@ mod tests {
     #[tokio::test]
     async fn html_is_cleaned_and_text_is_escaped() {
         let sent = "<p>a</p><script>b</script>";
-        let shown = shown(html(sent.to_owned()), Pictures::new()).await.unwrap();
-        assert!(shown.page.ends_with("<body><p>a</p></body></html>"));
-        assert!(!shown.is_reduced);
+        let body = shown(html(sent.to_owned()), Pictures::new()).await.unwrap();
+        assert!(body.page.ends_with("<body><p>a</p></body></html>"));
+        assert!(!body.is_reduced);
         let written = Written {
             is_html: false,
             ..html(sent.to_owned())
         };
-        let shown = shown(written, Pictures::new()).await.unwrap();
-        assert!(shown.page.contains("&lt;script&gt;b&lt;/script&gt;"));
-        assert!(!shown.is_reduced);
+        let body = shown(written, Pictures::new()).await.unwrap();
+        assert!(body.page.contains("&lt;script&gt;b&lt;/script&gt;"));
+        assert!(!body.is_reduced);
     }
 
     #[tokio::test]
@@ -158,10 +172,10 @@ mod tests {
             ..html("<p>deep".to_owned())
         };
         for written in [html(deep), cut] {
-            let shown = shown(written, Pictures::new()).await.unwrap();
-            assert!(shown.is_reduced);
-            assert!(shown.page.contains("deep") && !shown.page.contains("<b>"));
-            assert!(!shown.page.contains("<img"));
+            let body = shown(written, Pictures::new()).await.unwrap();
+            assert!(body.is_reduced);
+            assert!(body.page.contains("deep") && !body.page.contains("<b>"));
+            assert!(!body.page.contains("<img"));
         }
     }
 }

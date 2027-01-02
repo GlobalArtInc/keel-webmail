@@ -260,6 +260,16 @@ pub(super) fn charset(params: &BodyParams<'_>) -> String {
         .map_or_else(String::new, |(_, value)| value.to_string())
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn read_any_field(field: &[u8]) {
+    let mut opened = Opened::default();
+    for name in ["From", "To", "Cc", "Reply-To", "Subject", "Date"] {
+        fill_from_whole_field(&mut opened, &[name.as_bytes(), b": ", field].concat());
+    }
+    assert!(opened.subject.chars().count() <= 1000);
+    assert!(opened.to.len() <= EVERYONE_MAX);
+}
+
 #[cfg(test)]
 mod tests {
     use async_imap::imap_proto::Response;

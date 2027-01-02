@@ -146,6 +146,20 @@ fn tidy(text: &str, most: usize) -> String {
     tidied
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn read_any_part(encoding: Encoding, is_html: bool, bytes: &[u8]) {
+    let end = bytes.iter().position(|byte| *byte == b'\n').unwrap_or(0);
+    let (charset, bytes) = bytes.split_at(end);
+    let part = TextPart {
+        path: "1".to_owned(),
+        encoding,
+        charset: String::from_utf8_lossy(charset).into_owned(),
+        is_html,
+    };
+    assert!(whole_text(bytes, &part).0.len() <= TEXT_MAX);
+    assert!(start(bytes, &part).chars().count() <= START_MAX);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

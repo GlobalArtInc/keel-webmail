@@ -17,7 +17,8 @@
     "lint": "eslint . && tsc -p e2e/tsconfig.json",
     "test": "jest -c apps/webmail/jest.config.js",
     "build": "node tools/words.mjs && ng build webmail",
-    "e2e": "playwright test -c e2e/playwright.config.ts"
+    "e2e": "playwright test -c e2e/playwright.config.ts",
+    "e2e:letters": "playwright test -c e2e/letters/playwright.config.ts"
   },
   "dependencies": {
     "@angular/cdk": "~21.2.14",

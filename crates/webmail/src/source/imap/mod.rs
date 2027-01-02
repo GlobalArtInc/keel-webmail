@@ -36,6 +36,10 @@ use super::{
 use crate::address::Address;
 use crate::secret::Secret;
 
+#[cfg(fuzzing)]
+pub(crate) use self::letter::read_any_field;
+#[cfg(fuzzing)]
+pub(crate) use self::parts::names_of_any_part;
 pub(crate) use self::quote::quoted;
 
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(15);

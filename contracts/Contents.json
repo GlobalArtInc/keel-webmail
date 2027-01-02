@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Contents",
+  "type": "object",
+  "properties": {
+    "attachments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Attachment"
+      }
+    },
+    "cc": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Person"
+      }
+    },
+    "from": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Person"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "hasMorePeople": {
+      "type": "boolean"
+    },
+    "hasRemotePictures": {
+      "type": "boolean"
+    },
+    "isReduced": {
+      "type": "boolean"
+    },
+    "replyTo": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Person"
+      }
+    },
+    "sent": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "size": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "subject": {
+      "type": "string"
+    },
+    "to": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Person"
+      }
+    },
+    "uid": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "uid",
+    "to",
+    "cc",
+    "replyTo",
+    "hasMorePeople",
+    "subject",
+    "size",
+    "attachments",
+    "hasRemotePictures",
+    "isReduced"
+  ],
+  "$defs": {
+    "Attachment": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "part",
+        "name",
+        "type",
+        "size"
+      ]
+    },
+    "Person": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "address"
+      ]
+    }
+  }
+}
