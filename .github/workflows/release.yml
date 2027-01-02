@@ -60,6 +60,7 @@ jobs:
       - name: Build the page with the published words
         working-directory: frontend
         run: |
+          node tools/words-check.mjs
           pnpm build
           pnpm page
 

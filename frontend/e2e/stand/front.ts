@@ -8,7 +8,12 @@ import { join } from 'node:path';
 
 const ADDRESS = '127.0.0.1';
 
-function certificate(): { key: Buffer; cert: Buffer } {
+interface Identity {
+  key: Buffer;
+  cert: Buffer;
+}
+
+function certificate(): Identity {
   const directory = mkdtempSync(join(tmpdir(), 'keel-webmail-'));
   const [key, cert] = ['key.pem', 'cert.pem'].map((name) => join(directory, name));
   try {
