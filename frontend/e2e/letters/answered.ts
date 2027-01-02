@@ -26,6 +26,7 @@ export class Answered {
   readonly asked: string[] = [];
   origin = '';
   private body: Buffer = Buffer.alloc(0);
+  private isHeld = true;
   private server: Server | null = null;
 
   constructor(private readonly directory: string) {}
@@ -36,6 +37,10 @@ export class Answered {
 
   showUncleaned(letter: string): void {
     this.body = readFileSync(join(HOSTILE, `${letter}.html`));
+  }
+
+  holdNothing(): void {
+    this.isHeld = false;
   }
 
   async start(): Promise<void> {
@@ -54,14 +59,17 @@ export class Answered {
     const path = new URL(address, this.origin).pathname;
     if (path === '/webmail/') {
       response.setHeader('content-type', 'text/html; charset=utf-8');
-      response.end(
-        `<!doctype html><iframe sandbox="${SANDBOX}" src="api/m/1/letter/body"></iframe>`,
-      );
+      const sandbox = this.isHeld ? `sandbox="${SANDBOX}"` : '';
+      response.end(`<!doctype html><iframe ${sandbox} src="api/m/1/letter/body"></iframe>`);
       return;
     }
     this.asked.push(address);
     if (path === FRAME) {
-      this.dress(response, 'html.headers');
+      if (this.isHeld) {
+        this.dress(response, 'html.headers');
+      } else {
+        response.setHeader('content-type', 'text/html; charset=utf-8');
+      }
       response.end(this.body);
     } else if (path === PICTURE) {
       this.dress(response, 'picture.part');

@@ -17,10 +17,8 @@ pnpm e2e
   [server.md](server.md). The page has no `<base>`, no inline scripts and no inline styles: the
   styles of the components are adopted as constructed style sheets.
 - Send whoever asks for the path without its closing slash on to the path with it.
-- Answer `GET m/{box}/letter/body?folder=&uidValidity=&uid=` with the cleaned letter as a page of its
-  own, with its own policy, and let the client frame it: `frame-ancestors 'self'` and no
-  `X-Frame-Options: DENY`. The frame has no scripts. The client reads its height, so it needs
-  `allow-same-origin`.
+- Let the client frame `letter/body`, and nothing else: see "An open letter" there. The frame has no
+  scripts. The client reads its height, so it needs `allow-same-origin`.
 
 ## Words
 

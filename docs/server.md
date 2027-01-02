@@ -82,6 +82,10 @@ Everything is under `<base_path>/api/`. The types are in [`contracts/`](../contr
 | `GET m/{box}/letters?folder=&before=` | none | `200` with `Letters`, 50 at most |
 | `GET m/{box}/letters/changes?folder=&uidValidity=&since=&from=&to=` | none | `200` with `Changes` |
 | `POST m/{box}/letters/act` | `Act` | `204` |
+| `GET m/{box}/letter?folder=&uidValidity=&uid=` | none | `200` with `Contents` |
+| `GET m/{box}/letter/body?folder=&uidValidity=&uid=` | none | `200` with a page of HTML for a frame |
+| `GET m/{box}/letter/part?folder=&uidValidity=&uid=&part=` | none | `200` with the bytes of one part |
+| `GET m/{box}/letter/raw?folder=&uidValidity=&uid=` | none | `200` with the whole letter as it was sent |
 | `GET events` | none | `200` with a stream of `Event` |
 
 Every failure is a `Failure` with a `code`.
@@ -149,6 +153,62 @@ server could not read one of the letters. On that page `start` is empty and `has
 shown as far as it goes, and an address that the cut may have shortened is left out. A letter without
 readable headers stays in the list with an empty name and subject, so a hostile letter hides neither
 the others nor the next page.
+
+## An open letter
+
+`uidValidity` is that of the page the letter was listed on. When it is no longer that of the folder the
+answer is `folder_changed`; a letter or a part that is not there is `not_found`. Opening a letter does
+not mark it as read.
+
+`Contents` names up to 500 people in each of `to`, `cc` and `replyTo`, from the first 32 KiB of each
+field; `hasMorePeople` says that there were more. `attachments` are the parts that are not on the page of
+the letter: neither its text, nor another form of that text, nor a picture the text shows. At most 1000
+are listed. `part` is the number to ask `letter/part` with, and `size` is counted from the encoded size.
+`name` is the last part of the path that was sent, at most 150 characters and an ending, without control
+marks, the marks that turn the direction of text and the invisible ones.
+
+### The page of the letter
+
+The HTML of a stranger is cleaned on the server and shown in a frame that runs nothing. A script would
+have to pass three refusals that do not lean on each other: the cleaning, `default-src 'none'` of the
+policy of the page, and its `sandbox` without `allow-scripts`.
+
+- **Cleaning** keeps a list of tags and attributes and drops everything else. There are no scripts,
+  styles of a page, forms, frames, drawings, media, `id` and `class`. In `style` only color, font,
+  alignment, margins, borders and width are kept, as plain words, numbers and colors: no function but
+  a color, no negative length, no unit of the window. The height of `html` and `body` cannot be set,
+  since the client measures the page.
+- **Links** lead to `http`, `https` and `mailto` only, and open apart without a referrer. When the text
+  of a link looks like an address and the link leads elsewhere, the real one stands next to it.
+- **Pictures** come only from the letter itself (`cid:`), through `letter/part`. Those from the internet
+  are left out, and `hasRemotePictures` says so.
+- **Limits** hold before the cleaning: 1 MiB of text, 20 000 nodes, 200 levels. They are counted by a
+  parser that keeps no text and is stopped between steps of 256 bytes, because a short text can unfold
+  into millions of nodes. Counting may take half a second and the whole work 2 seconds, in a thread of
+  its own, four letters at one time. A letter over a limit is shown as its text without markup, and
+  `isReduced` says so. It is also `true`, with an empty page, when the structure of the letter cannot
+  be read.
+- The cleaning ends with the cleaner: the addresses next to links are added before its last pass, so
+  nothing is added to what it let through.
+
+A text without HTML is shown as it is, with its `http` and `https` addresses as links.
+
+This is the only answer that may be framed, by the same origin. Every other one, a failure of this
+address included, says `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+
+### Files
+
+`letter/part` and `letter/raw` are always downloads: `Content-Disposition: attachment`,
+`application/octet-stream`, `nosniff` and a policy with `sandbox`, so no bytes of a stranger open as a
+page of this origin. With `picture=true` a part is answered with the type of a picture, when its first
+bytes are those of PNG, JPEG, GIF, WebP or AVIF, and is `not_found` otherwise. SVG is none of them.
+
+A part is read from the mail server and passed on in pieces of 256 KiB, and the next piece is asked for
+when the browser took the last one. A download therefore holds well under 1 MiB of memory and needs no
+limit of its own: it is never longer than the letter the mail server took in. Between pieces it holds no
+connection to the mail server, and it ends with the session. When it breaks off, so does the
+connection: a cut file is never told to be whole. The 30 seconds for an answer are counted until its
+first bytes, then for each piece anew.
 
 ## Events
 
@@ -232,7 +292,8 @@ browser that asked.
 
 It never holds passwords, cookies or what was typed as a login that failed, and nothing of a letter: no
 subjects, no addresses of senders, no names of folders. Of an error of the mail server only its code is
-written.
+written. Of a fault in the program only its place in the code is written, since the words of a fault may
+quote what was being read.
 
 The IMAP library writes every command, the password included, to the crate `log` at the level `trace`,
 so the crate `keel-webmail` compiles that level out, which silences `trace` of everyone in the same
@@ -240,7 +301,13 @@ program who writes through `log`, and does not build when it is on.
 
 ## Stand
 
-`cargo fuzz run folder_name` checks that the name of a folder is always one argument of a command.
+`cargo fuzz run folder_name` checks that the name of a folder is always one argument of a command,
+`letter_html` that cleaned HTML holds nothing but what is allowed, and `letter_parts` that a part is
+unpacked by pieces as at once, and that the name of a file is only a name.
 
 `hack/stand/run.sh <binary>` runs the client without a network against Dovecot of Debian 13 in a
-container. CI does it on every pull request.
+container. CI does it on every pull request. With a second argument, a directory, it leaves there the
+pages of its letters as they were answered, the hostile ones of `hack/stand/letters` among them, and
+`LETTERS=<directory> pnpm e2e:letters` opens them in Chromium: nothing may run, and nothing may be asked
+for outside of the letter. The same is checked with the letters as they were sent, so the frame is known
+to hold without the cleaning.
