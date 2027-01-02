@@ -1,6 +1,15 @@
 import { expect, Page } from '@playwright/test';
 import { ADDRESS } from './data';
-import { enter, isNarrow, openLetter, test } from './fixtures';
+import {
+  address,
+  attach,
+  composeWindow,
+  enter,
+  isNarrow,
+  openLetter,
+  test,
+  write,
+} from './fixtures';
 
 interface Finding {
   id: string;
@@ -68,6 +77,17 @@ for (const scheme of ['dark', 'light'] as const) {
         await expect(page.getByTestId('folder').first()).toBeVisible();
         expect(await findings(page)).toEqual([]);
       }
+    });
+
+    test('the window of a letter, with a file and an error', async ({ page, mail }) => {
+      mail.dictionary = 'built';
+      await enter(page, mail);
+      await write(page);
+      await address(page, 'to', 'not an address');
+      await attach(page, { name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('one') });
+      await expect(page.getByTestId('compose-send')).toBeEnabled();
+      await expect(composeWindow(page)).toBeVisible();
+      expect(await findings(page)).toEqual([]);
     });
   });
 }

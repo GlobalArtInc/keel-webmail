@@ -9,6 +9,9 @@ import {
   Folder,
   Letter,
   MailEvent,
+  NewUpload,
+  Send,
+  SentState,
   SignIn,
 } from '../apps/webmail/src/app/api/contracts.generated';
 import { breaks, Contract } from './contracts';
@@ -38,7 +41,19 @@ const STATUS: Partial<Record<Code, number>> = {
   no_folder: 404,
   no_trash: 409,
   folder_changed: 409,
+  too_many_streams: 429,
+  too_slow: 503,
+  no_sending: 409,
+  recipients_refused: 422,
+  letter_refused: 422,
+  letter_too_large: 413,
+  try_later: 503,
+  no_room: 507,
+  upload_gone: 410,
+  original_gone: 409,
+  internal: 500,
 };
+const PIECE = 524_288;
 
 export interface Recorded {
   method: string;
@@ -49,6 +64,19 @@ export interface Recorded {
 export interface Refusal {
   code: Code;
   retryAfter?: number;
+  recipients?: string[];
+}
+
+export interface Partly {
+  keep: number;
+}
+
+export type SendAnswer = SentState | Refusal | 'cut';
+export type PieceAnswer = Partly | Refusal | 'cut';
+
+export interface FakeUpload {
+  asked: NewUpload;
+  bytes: Buffer;
 }
 
 export interface Box {
@@ -60,6 +88,7 @@ export interface Box {
 
 export class FakeMail {
   signedIn = false;
+  address = ADDRESS;
   pageSize = 50;
   number = BOX;
   reloadOnce = false;
@@ -68,6 +97,15 @@ export class FakeMail {
   refuseContents: Refusal | null = null;
   refuseSignIn: Refusal | null = null;
   refuseAct: Refusal | null = null;
+  refuseQuote: Refusal | null = null;
+  canSend = true;
+  quoteText = 'Hi Anna,\n\nThe three test tiles came out of the kiln this morning.';
+  isQuoteCut = false;
+  readonly sendAnswers: SendAnswer[] = [];
+  readonly pieceAnswers: PieceAnswer[] = [];
+  readonly pieces: number[] = [];
+  readonly uploads = new Map<string, FakeUpload>();
+  readonly removed: string[] = [];
   dictionary: Record<string, string> | 'built' = {};
   folders: Folder[] = folders();
   readonly requests: Recorded[] = [];
@@ -78,6 +116,8 @@ export class FakeMail {
   private modSeq = 1;
   private gate: Promise<void> | null = null;
   private pageGate: Promise<void> | null = null;
+  private pieceGate: Promise<void> | null = null;
+  private made = 0;
   private server: Server | null = null;
   origin = '';
 
@@ -141,6 +181,16 @@ export class FakeMail {
     let release: () => void = () => undefined;
     this.pageGate = new Promise((done) => (release = done));
     return () => release();
+  }
+
+  holdLaterPieces(): void {
+    this.pieceGate = new Promise(() => undefined);
+  }
+
+  sends(): Send[] {
+    return this.requests
+      .filter((request) => request.path.endsWith('/send'))
+      .map((request) => request.body as Send);
   }
 
   acts(): Act[] {
@@ -220,7 +270,10 @@ export class FakeMail {
     query: URLSearchParams,
   ): Promise<void> {
     const method = request.method ?? 'GET';
-    const body = method === 'POST' ? await read(request) : null;
+    const raw = method === 'POST' ? await read(request) : Buffer.alloc(0);
+    const isBytes = request.headers['content-type'] === 'application/octet-stream';
+    const body = isBytes || raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
+    const upload = new RegExp(`^m/${this.number}/uploads/([^/]+)(/remove)?$`).exec(path);
     this.requests.push({ method, path: request.url ?? '', body });
     if (method === 'POST' && !this.isOwn(request)) {
       this.refuse(response, { code: 'wrong_origin' });
@@ -232,7 +285,7 @@ export class FakeMail {
     } else if (!this.signedIn) {
       this.refuse(response, { code: 'signed_out' });
     } else if (path === 'me') {
-      this.send(response, 'Me', { address: ADDRESS, box: this.number });
+      this.me(response);
     } else if (path === 'events') {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.write(':\n\n');
@@ -250,6 +303,18 @@ export class FakeMail {
       this.act(response, body);
     } else if (path === `m/${this.number}/letter`) {
       this.opened(response, query);
+    } else if (path === `m/${this.number}/letter/text`) {
+      this.quote(response, query);
+    } else if (method === 'POST' && path === `m/${this.number}/send`) {
+      this.letter(response, body);
+    } else if (method === 'POST' && path === `m/${this.number}/uploads`) {
+      this.newUpload(response, body);
+    } else if (method === 'POST' && upload?.[2]) {
+      this.removed.push(upload[1]);
+      this.uploads.delete(upload[1]);
+      response.writeHead(204).end();
+    } else if (method === 'POST' && upload) {
+      await this.piece(response, upload[1], Number(query.get('from')), raw, isBytes);
     } else if (path === `m/${this.number}/letter/part`) {
       response.setHeader('content-type', 'application/octet-stream');
       response.setHeader('content-disposition', 'attachment; filename="sheet.pdf"');
@@ -270,12 +335,82 @@ export class FakeMail {
     const form = body as SignIn;
     if (this.refuseSignIn) {
       this.refuse(response, this.refuseSignIn);
-    } else if (form.login !== ADDRESS || form.password !== PASSWORD) {
+    } else if (form.login !== this.address || form.password !== PASSWORD) {
       this.refuse(response, { code: 'sign_in_failed' });
     } else {
       this.signedIn = true;
-      this.send(response, 'Me', { address: ADDRESS, box: this.number });
+      this.number = String(Number(this.number) + 1);
+      this.uploads.clear();
+      this.me(response);
     }
+  }
+
+  private me(response: ServerResponse): void {
+    this.send(response, 'Me', { address: this.address, box: this.number, canSend: this.canSend });
+  }
+
+  private quote(response: ServerResponse, query: URLSearchParams): void {
+    if (!this.asked(query) || this.refuseQuote) {
+      this.refuse(response, this.refuseQuote ?? { code: 'not_found' });
+      return;
+    }
+    this.send(response, 'Quote', { text: this.quoteText, isCut: this.isQuoteCut });
+  }
+
+  private letter(response: ServerResponse, body: unknown): void {
+    this.check('Send', body);
+    const isLost = (body as Send).uploads?.some((name) => !this.uploads.has(name)) ?? false;
+    const answer = this.sendAnswers.shift() ?? (isLost ? { code: 'upload_gone' } : 'sent');
+    if (answer === 'cut') {
+      this.cut(response);
+    } else if (typeof answer === 'string') {
+      this.send(response, 'Sent', { state: answer });
+    } else {
+      this.refuse(response, answer);
+    }
+  }
+
+  private newUpload(response: ServerResponse, body: unknown): void {
+    this.check('NewUpload', body);
+    this.made += 1;
+    const name = `upload-${this.made}`;
+    this.uploads.set(name, { asked: body as NewUpload, bytes: Buffer.alloc(0) });
+    this.send(response, 'Upload', { upload: name, received: 0 });
+  }
+
+  private async piece(
+    response: ServerResponse,
+    name: string,
+    from: number,
+    bytes: Buffer,
+    isBytes: boolean,
+  ): Promise<void> {
+    if (!isBytes || bytes.length > PIECE) {
+      this.problems.push(`a piece of ${bytes.length} bytes, sent as bytes: ${isBytes}`);
+    }
+    this.pieces.push(from);
+    if (from > 0) {
+      await this.pieceGate;
+    }
+    const held = this.uploads.get(name);
+    const answer = this.pieceAnswers.shift();
+    if (answer === 'cut') {
+      this.cut(response);
+    } else if (!held) {
+      this.refuse(response, { code: 'upload_gone' });
+    } else if (answer && 'code' in answer) {
+      this.refuse(response, answer);
+    } else {
+      if (from === held.bytes.length) {
+        held.bytes = Buffer.concat([held.bytes, bytes.subarray(0, answer?.keep)]);
+      }
+      this.send(response, 'Upload', { upload: name, received: held.bytes.length });
+    }
+  }
+
+  private cut(response: ServerResponse): void {
+    response.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
+    response.write('{', () => response.destroy());
   }
 
   private counted(): Folder[] {
@@ -468,11 +603,10 @@ export class FakeMail {
   }
 }
 
-async function read(request: IncomingMessage): Promise<unknown> {
+async function read(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) {
     chunks.push(chunk as Buffer);
   }
-  const text = Buffer.concat(chunks).toString('utf8');
-  return text === '' ? null : JSON.parse(text);
+  return Buffer.concat(chunks);
 }

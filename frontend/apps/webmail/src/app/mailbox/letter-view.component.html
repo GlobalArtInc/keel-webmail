@@ -117,6 +117,42 @@
       @if (contents.attachments.length > 0) {
         <mail-attachments [attachments]="contents.attachments" [address]="view.addresses.part" />
       }
+      @if (canWrite) {
+        <div class="answers">
+          <button
+            phxButton
+            icon="reply"
+            type="button"
+            rounded
+            data-testid="reply"
+            (click)="answer('reply', view, contents)"
+          >
+            {{ 'webmail.letter.reply' | word }}
+          </button>
+          @if (isForMany()) {
+            <button
+              phxButton
+              icon="users"
+              type="button"
+              rounded
+              data-testid="reply-all"
+              (click)="answer('reply_all', view, contents)"
+            >
+              {{ 'webmail.letter.reply_all' | word }}
+            </button>
+          }
+          <button
+            phxButton
+            icon="forward"
+            type="button"
+            rounded
+            data-testid="forward"
+            (click)="answer('forward', view, contents)"
+          >
+            {{ 'webmail.letter.forward' | word }}
+          </button>
+        </div>
+      }
     } @else if (loading.error()) {
       <p class="note" role="alert" data-testid="letter-failed">
         <phx-icon name="triangle-alert" [size]="18" />

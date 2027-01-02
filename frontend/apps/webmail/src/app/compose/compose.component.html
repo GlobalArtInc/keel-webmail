@@ -1,0 +1,277 @@
+@if (compose.letter(); as letter) {
+  <section
+    class="window"
+    role="dialog"
+    tabindex="-1"
+    aria-labelledby="compose-title"
+    data-testid="compose-window"
+    [class.full]="narrow()"
+    [class.folded]="isFolded()"
+  >
+    <header class="head">
+      @if (narrow()) {
+        <button
+          phxIconButton="transparent"
+          icon="x"
+          data-testid="compose-close"
+          [label]="'webmail.common.close' | word"
+          [disabled]="letter.phase === 'sending'"
+          (click)="close()"
+        ></button>
+      }
+      <h2 id="compose-title" class="mail-line">{{ 'webmail.compose.title' | word }}</h2>
+      @if (narrow()) {
+        <button
+          phxIconButton="transparent"
+          icon="paperclip"
+          data-testid="compose-attach"
+          [label]="'webmail.compose.attach' | word"
+          [disabled]="isLocked()"
+          (click)="picker.open()"
+        ></button>
+        <button
+          phxButton="primary"
+          icon="send"
+          type="button"
+          rounded
+          data-testid="compose-send"
+          [loading]="letter.phase === 'sending'"
+          [disabled]="!compose.canSend()"
+          (click)="send()"
+        >
+          {{
+            (letter.phase === 'sending' ? 'webmail.compose.sending' : 'webmail.compose.send') | word
+          }}
+        </button>
+      } @else {
+        <button
+          phxIconButton="transparent"
+          data-testid="compose-fold"
+          [icon]="isFolded() ? 'chevron-up' : 'minus'"
+          [label]="(isFolded() ? 'webmail.compose.restore' : 'webmail.compose.minimise') | word"
+          (click)="isFolded() ? compose.restore() : compose.isMinimised.set(true)"
+        ></button>
+        <button
+          phxIconButton="transparent"
+          icon="x"
+          data-testid="compose-close"
+          [label]="'webmail.common.close' | word"
+          [disabled]="letter.phase === 'sending'"
+          (click)="close()"
+        ></button>
+      }
+    </header>
+    <div class="content" [hidden]="isFolded()">
+      @if (letter.phase === 'unresolved') {
+        <phx-banner status="info" data-testid="compose-unresolved">
+          {{ 'webmail.compose.unresolved' | word }}
+          <button
+            phxBannerActions
+            phxButton
+            type="button"
+            data-testid="compose-check"
+            (click)="compose.checkAgain()"
+          >
+            {{ 'webmail.compose.check_again' | word }}
+          </button>
+        </phx-banner>
+      }
+      @if (letter.phase === 'unknown') {
+        <phx-banner status="warning" role="alert" data-testid="compose-unknown">
+          {{ 'webmail.compose.unknown' | word }}
+          <button
+            phxBannerActions
+            phxButton
+            type="button"
+            data-testid="compose-send-again"
+            (click)="compose.sendAgain()"
+          >
+            {{ 'webmail.compose.send_again' | word }}
+          </button>
+          <button
+            phxBannerActions
+            phxButton="transparent"
+            type="button"
+            data-testid="compose-give-up"
+            (click)="compose.discard(true)"
+          >
+            {{ 'webmail.common.close' | word }}
+          </button>
+        </phx-banner>
+      }
+      @if (letter.problem; as problem) {
+        <phx-banner status="danger" role="alert" data-testid="compose-problem">
+          {{ problem | word }}
+        </phx-banner>
+      }
+      @if (refusedElsewhere(); as addresses) {
+        <phx-banner status="danger" role="alert" data-testid="compose-problem">
+          {{ 'webmail.compose.error.refused' | word: { addresses: addresses } }}
+        </phx-banner>
+      }
+      <div class="scroll">
+        <fieldset [disabled]="isLocked()">
+          <legend class="mail-hidden">{{ 'webmail.compose.title' | word }}</legend>
+          <phx-tags-field
+            #toField
+            width="full"
+            data-testid="compose-to"
+            [label]="'webmail.compose.to' | word"
+            [value]="letter.to"
+            [disabled]="isLocked()"
+            [error]="errors().to"
+            [invalid]="errors().to !== null"
+            (valueChange)="compose.setPeople('to', $event)"
+            (paste)="paste('to', $event, toField)"
+          />
+          <phx-tags-field
+            #ccField
+            width="full"
+            data-testid="compose-cc"
+            [label]="'webmail.compose.cc' | word"
+            [value]="letter.cc"
+            [disabled]="isLocked()"
+            [error]="errors().cc"
+            [invalid]="errors().cc !== null"
+            (valueChange)="compose.setPeople('cc', $event)"
+            (paste)="paste('cc', $event, ccField)"
+          />
+          @if (letter.isBccShown) {
+            <phx-tags-field
+              #bccField
+              width="full"
+              data-testid="compose-bcc"
+              [label]="'webmail.compose.bcc' | word"
+              [value]="letter.bcc"
+              [disabled]="isLocked()"
+              [error]="errors().bcc"
+              [invalid]="errors().bcc !== null"
+              (valueChange)="compose.setPeople('bcc', $event)"
+              (paste)="paste('bcc', $event, bccField)"
+            />
+          } @else {
+            <button
+              phxTextButton="link"
+              type="button"
+              class="link"
+              data-testid="compose-show-bcc"
+              (click)="compose.showBcc()"
+            >
+              {{ 'webmail.compose.bcc' | word }}
+            </button>
+          }
+          @if (letter.hasMorePeople) {
+            <p class="note" data-testid="compose-more-people">
+              {{ 'webmail.compose.more_people' | word }}
+            </p>
+          }
+          <phx-input
+            width="full"
+            name="subject"
+            autocomplete="off"
+            data-testid="compose-subject"
+            [label]="'webmail.compose.subject' | word"
+            [maxlength]="1000"
+            [disabled]="isLocked()"
+            [ngModel]="letter.subject"
+            (ngModelChange)="compose.setSubject($event)"
+          />
+          <phx-input
+            #textField
+            multiline
+            width="full"
+            name="text"
+            class="text"
+            data-testid="compose-text"
+            [label]="'webmail.compose.text' | word"
+            [rows]="10"
+            [autosize]="false"
+            [disabled]="isLocked()"
+            [ngModel]="letter.text"
+            (ngModelChange)="compose.setText($event)"
+          />
+          @if (letter.quote === 'loading') {
+            <phx-loader [loading]="true" [size]="24" />
+          }
+          @if (letter.quote === 'failed') {
+            <phx-banner status="warning" role="alert" data-testid="compose-quote-failed">
+              {{ 'webmail.compose.quote_failed' | word }}
+              <button phxBannerActions phxButton type="button" (click)="compose.quote()">
+                {{ 'webmail.common.retry' | word }}
+              </button>
+            </phx-banner>
+          }
+          @if (letter.isQuoteCut) {
+            <p class="note" data-testid="compose-quote-cut">
+              {{ 'webmail.compose.quote_cut' | word }}
+            </p>
+          }
+          @if (forwarded().length > 0) {
+            <div class="forwarded" data-testid="compose-parts">
+              @for (file of forwarded(); track file.part) {
+                <phx-chip
+                  icon="paperclip"
+                  [removable]="!isLocked()"
+                  [removeLabel]="file.remove"
+                  (remove)="compose.removePart(file.part)"
+                >
+                  {{ file.label }}
+                </phx-chip>
+              }
+            </div>
+          }
+          <phx-file-picker
+            #picker
+            appearance="button"
+            width="full"
+            multiple
+            data-testid="compose-files"
+            [label]="'webmail.compose.attach' | word"
+            [chooseText]="'webmail.compose.attach' | word"
+            [files]="files()"
+            [progress]="progress()"
+            [fileErrors]="fileErrors()"
+            [disabled]="isLocked()"
+            (filesChange)="compose.changeFiles($event)"
+          />
+          @if (uploading(); as uploading) {
+            <p class="note" role="status" data-testid="compose-uploading">{{ uploading }}</p>
+          }
+          @if (excess(); as excess) {
+            <p class="note problem" role="alert" data-testid="compose-excess">{{ excess }}</p>
+          }
+          @if (hasFailed()) {
+            <button
+              phxButton
+              type="button"
+              class="link"
+              data-testid="compose-retry-files"
+              (click)="compose.retryUploads()"
+            >
+              {{ 'webmail.common.retry' | word }}
+            </button>
+          }
+        </fieldset>
+      </div>
+      @if (!narrow()) {
+        <footer>
+          <button
+            phxButton="primary"
+            icon="send"
+            type="button"
+            rounded
+            data-testid="compose-send"
+            [loading]="letter.phase === 'sending'"
+            [disabled]="!compose.canSend()"
+            (click)="send()"
+          >
+            {{
+              (letter.phase === 'sending' ? 'webmail.compose.sending' : 'webmail.compose.send')
+                | word
+            }}
+          </button>
+        </footer>
+      }
+    </div>
+  </section>
+}

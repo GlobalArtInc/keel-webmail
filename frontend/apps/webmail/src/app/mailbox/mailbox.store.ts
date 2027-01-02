@@ -30,7 +30,8 @@ export interface Place {
 }
 
 export interface PlaceState {
-  mail: Place;
+  mail?: Place;
+  compose?: boolean;
 }
 
 @Injectable()
@@ -93,7 +94,11 @@ export class MailboxStore {
   }
 
   async start(): Promise<void> {
-    const place = (history.state as PlaceState | null)?.mail;
+    const state = history.state as PlaceState | null;
+    if (state?.compose) {
+      history.replaceState({ mail: state.mail }, '');
+    }
+    const place = state?.mail;
     this.stream.start();
     await this.foldersSync.request();
     if (this.chosen) {
@@ -133,7 +138,7 @@ export class MailboxStore {
   }
 
   open(letter: Letter): void {
-    const isOpen = (history.state as PlaceState | null)?.mail.uid != null;
+    const isOpen = (history.state as PlaceState | null)?.mail?.uid != null;
     this.openUid.set(letter.uid);
     this.remember(letter.uid, isOpen ? 'replace' : 'push');
     if (!has(letter, 'seen')) {
@@ -146,7 +151,10 @@ export class MailboxStore {
       return;
     }
     this.openUid.set(null);
-    if ((history.state as PlaceState | null)?.mail.uid != null) {
+    const state = history.state as PlaceState | null;
+    if (state?.compose) {
+      this.remember(null, 'replace');
+    } else if (state?.mail?.uid != null) {
       history.back();
     }
   }
@@ -448,6 +456,9 @@ export class MailboxStore {
 
   private remember(uid: number | null, how: 'push' | 'replace'): void {
     const state: PlaceState = { mail: { folder: this.current(), uid } };
+    if (how === 'replace' && (history.state as PlaceState | null)?.compose) {
+      state.compose = true;
+    }
     if (how === 'push') {
       history.pushState(state, '');
     } else {

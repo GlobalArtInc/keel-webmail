@@ -7,6 +7,7 @@ export function provideMailLabels(): Provider {
     provide: PHX_LABELS,
     useFactory: (): PhxLabels => {
       const words = inject(Words);
+      const remove = words.t('webmail.compose.remove_file', { name: '' }).trim();
       return {
         ...PHX_DEFAULT_LABELS,
         loading: words.t('webmail.common.loading'),
@@ -18,6 +19,8 @@ export function provideMailLabels(): Provider {
         showPassword: words.t('webmail.signin.show_password'),
         hidePassword: words.t('webmail.signin.hide_password'),
         notifications: words.t('webmail.title'),
+        remove,
+        removeFile: remove,
       };
     },
   };

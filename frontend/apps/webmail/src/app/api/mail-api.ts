@@ -9,7 +9,12 @@ import {
   Folders,
   Letters,
   Me,
+  NewUpload,
+  Quote,
+  Send,
+  Sent,
   SignIn,
+  Upload,
 } from './contracts.generated';
 
 const ANSWER_WITHIN = 35_000;
@@ -27,6 +32,7 @@ export interface LetterAddresses {
   body: string;
   part: string;
   raw: string;
+  quote: string;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -40,7 +46,7 @@ export class MailApi {
 
   async signIn(form: SignIn): Promise<Me> {
     const response = await this.post('api/sign-in', form);
-    return (await response.json()) as Me;
+    return answerOf<Me>(response);
   }
 
   async signOut(): Promise<void> {
@@ -79,7 +85,7 @@ export class MailApi {
   }
 
   async events(signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
-    const response = await this.send('api/events', { signal });
+    const response = await this.ask('api/events', { signal });
     if (response.body === null) {
       throw new ApiError('internal');
     }
@@ -88,6 +94,41 @@ export class MailApi {
 
   contents(address: string): Promise<Contents> {
     return this.read<Contents>(address);
+  }
+
+  quote(address: string): Promise<Quote> {
+    return this.read<Quote>(address);
+  }
+
+  async send(box: string, letter: Send): Promise<Sent> {
+    const response = await this.post(`${mailbox(box)}/send`, letter);
+    return answerOf<Sent>(response);
+  }
+
+  async newUpload(box: string, upload: NewUpload): Promise<Upload> {
+    const response = await this.post(`${mailbox(box)}/uploads`, upload);
+    return answerOf<Upload>(response);
+  }
+
+  async uploadPiece(
+    box: string,
+    upload: string,
+    from: number,
+    piece: Blob,
+    signal: AbortSignal,
+  ): Promise<Upload> {
+    const query = new URLSearchParams({ from: String(from) });
+    const response = await this.ask(`${uploadOf(box, upload)}?${query}`, {
+      method: 'POST',
+      headers: { 'X-Keel-Mail': '1', 'Content-Type': 'application/octet-stream' },
+      body: piece,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(ANSWER_WITHIN)]),
+    });
+    return answerOf<Upload>(response);
+  }
+
+  async removeUpload(box: string, upload: string): Promise<void> {
+    await this.post(`${uploadOf(box, upload)}/remove`);
   }
 
   addresses(box: string, folder: string, uidValidity: number, uid: number): LetterAddresses {
@@ -102,12 +143,13 @@ export class MailApi {
       body: `${letter}/body?${query}`,
       part: `${letter}/part?${query}`,
       raw: `${letter}/raw?${query}`,
+      quote: `${letter}/text?${query}`,
     };
   }
 
   private async read<T>(path: string): Promise<T> {
-    const response = await this.send(path, { signal: AbortSignal.timeout(ANSWER_WITHIN) });
-    return (await response.json()) as T;
+    const response = await this.ask(path, { signal: AbortSignal.timeout(ANSWER_WITHIN) });
+    return answerOf<T>(response);
   }
 
   private post(path: string, body?: unknown): Promise<Response> {
@@ -115,7 +157,7 @@ export class MailApi {
     if (body !== undefined) {
       headers.set('Content-Type', 'application/json');
     }
-    return this.send(path, {
+    return this.ask(path, {
       method: 'POST',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -123,7 +165,7 @@ export class MailApi {
     });
   }
 
-  private async send(path: string, init: RequestInit): Promise<Response> {
+  private async ask(path: string, init: RequestInit): Promise<Response> {
     let response: Response;
     try {
       response = await fetch(path, init);
@@ -137,7 +179,7 @@ export class MailApi {
     if (error.code === 'signed_out') {
       this.lost.next();
     }
-    const box = /^api\/m\/([^/]+)\/(?!letter\?)/.exec(path)?.[1];
+    const box = /^api\/m\/([^/]+)\/(?!letter(?:\/text)?\?)/.exec(path)?.[1];
     if (error.code === 'not_found' && box !== undefined) {
       this.unknownBox.next(decodeURIComponent(box));
     }
@@ -149,10 +191,26 @@ function mailbox(box: string): string {
   return `api/m/${encodeURIComponent(box)}`;
 }
 
+function uploadOf(box: string, upload: string): string {
+  return `${mailbox(box)}/uploads/${encodeURIComponent(upload)}`;
+}
+
+async function answerOf<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new ApiError('network');
+  }
+}
+
 async function failureOf(response: Response): Promise<ApiError> {
   try {
     const failure = (await response.json()) as Failure;
-    return new ApiError(failure.code ?? 'internal', failure.retryAfter ?? null);
+    return new ApiError(
+      failure.code ?? 'internal',
+      failure.retryAfter ?? null,
+      failure.recipients ?? [],
+    );
   } catch {
     return new ApiError('internal');
   }

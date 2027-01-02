@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, inject, resource } from '@angular/core';
 import {
   PHX_LAYOUT_TABLET_QUERY,
+  PhxButtonComponent,
   PhxConfirmService,
   PhxEmptyComponent,
   PhxIconButtonComponent,
@@ -8,8 +9,10 @@ import {
   PhxToolbarButtonComponent,
   PhxToolbarComponent,
 } from '@globalart/phoenix-ui';
-import { Letter, Person } from '../api/contracts.generated';
+import { Contents, Letter, Person } from '../api/contracts.generated';
 import { LetterAddresses, MailApi } from '../api/mail-api';
+import { Answering, ComposeStore } from '../compose/compose.store';
+import { hasOthers } from '../compose/recipients';
 import { clock, dayGroup, fullDate, receivedAt } from '../format/letter-dates';
 import { initialsOf, nameOf } from '../format/people';
 import { matches } from '../platform/narrow';
@@ -45,6 +48,7 @@ const COPIES_SHOWN = 20;
   imports: [
     AttachmentsComponent,
     LetterFrameComponent,
+    PhxButtonComponent,
     PhxEmptyComponent,
     PhxIconButtonComponent,
     PhxIconComponent,
@@ -62,6 +66,8 @@ export class LetterViewComponent {
   private readonly words = inject(Words);
   private readonly confirms = inject(PhxConfirmService);
   private readonly me = inject(Session).me()!;
+  private readonly compose = inject(ComposeStore);
+  protected readonly canWrite = this.me.canSend !== false;
 
   protected readonly narrow = matches(PHX_LAYOUT_TABLET_QUERY);
 
@@ -96,6 +102,11 @@ export class LetterViewComponent {
   protected readonly contents = computed(() =>
     this.loading.hasValue() ? this.loading.value() : null,
   );
+
+  protected readonly isForMany = computed(() => {
+    const contents = this.contents();
+    return contents !== null && hasOthers(contents, this.me.address);
+  });
 
   protected readonly copies = computed<Copies | null>(() => {
     const people = this.contents()?.cc ?? [];
@@ -136,6 +147,19 @@ export class LetterViewComponent {
     if (isAgreed && still) {
       await this.store.delete(still);
     }
+  }
+
+  protected answer(answering: Answering, view: OpenLetter, contents: Contents): void {
+    const listing = this.store.listing();
+    if (!listing) {
+      return;
+    }
+    this.compose.answer(answering, {
+      contents,
+      folder: listing.folder,
+      uidValidity: listing.uidValidity,
+      received: view.letter.received,
+    });
   }
 
   private listed(names: string[]): string {
