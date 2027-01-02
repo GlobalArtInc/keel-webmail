@@ -6,6 +6,7 @@ mod text;
 use std::fmt;
 
 use async_trait::async_trait;
+use mail_parser::Encoding;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,9 +18,10 @@ pub(crate) use imap::Imap;
 #[cfg(fuzzing)]
 pub(crate) use imap::quoted;
 pub(crate) use places::{Place, Places, wait};
-pub(crate) use text::{TextPart, is_hidden};
+pub(crate) use text::{TextPart, is_hidden, whole_text};
 
 pub(crate) const PAGE: u32 = 50;
+pub(crate) const PIECE: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -27,6 +29,7 @@ pub(crate) enum Refusal {
     NoFolder,
     NoTrash,
     FolderChanged,
+    NoLetter,
     Unreadable,
     Unavailable(String),
 }
@@ -126,6 +129,38 @@ pub(crate) struct Page {
     pub(crate) letters: Vec<Letter>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Which {
+    pub(crate) folder: FolderName,
+    pub(crate) uid_validity: u32,
+    pub(crate) uid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) size: u32,
+    pub(crate) encoding: Encoding,
+    pub(crate) id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Opened {
+    pub(crate) uid: u32,
+    pub(crate) from: Option<Person>,
+    pub(crate) to: Vec<Person>,
+    pub(crate) cc: Vec<Person>,
+    pub(crate) reply_to: Vec<Person>,
+    pub(crate) has_more_people: bool,
+    pub(crate) subject: String,
+    pub(crate) sent: Option<String>,
+    pub(crate) size: u32,
+    pub(crate) text: Option<TextPart>,
+    pub(crate) parts: Vec<Part>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Since {
     pub(crate) uid_validity: u32,
@@ -215,6 +250,10 @@ pub(crate) trait Mailbox: Send {
 
     async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal>;
 
+    async fn letter(&mut self, which: &Which, detail: Detail) -> Result<Opened, Refusal>;
+
+    async fn piece(&mut self, which: &Which, path: &str, from: u32) -> Result<Vec<u8>, Refusal>;
+
     async fn act(&mut self, order: &Order) -> Result<(), Refusal>;
 
     async fn watch(&mut self, standings: Tell<'_>) -> Result<(), Refusal>;
@@ -285,6 +324,14 @@ pub(crate) mod testing {
 
         async fn text_start(&mut self, _: &mut [Letter]) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        async fn letter(&mut self, _: &Which, _: Detail) -> Result<Opened, Refusal> {
+            Err(Refusal::NoLetter)
+        }
+
+        async fn piece(&mut self, _: &Which, _: &str, _: u32) -> Result<Vec<u8>, Refusal> {
+            Err(Refusal::NoLetter)
         }
 
         async fn act(&mut self, _: &Order) -> Result<(), Refusal> {
@@ -393,6 +440,19 @@ pub(crate) mod testing {
 
         async fn text_start(&mut self, letters: &mut [Letter]) -> Result<(), Refusal> {
             self.counted.text_start(letters).await
+        }
+
+        async fn letter(&mut self, which: &Which, detail: Detail) -> Result<Opened, Refusal> {
+            self.counted.letter(which, detail).await
+        }
+
+        async fn piece(
+            &mut self,
+            which: &Which,
+            path: &str,
+            from: u32,
+        ) -> Result<Vec<u8>, Refusal> {
+            self.counted.piece(which, path, from).await
         }
 
         async fn act(&mut self, order: &Order) -> Result<(), Refusal> {

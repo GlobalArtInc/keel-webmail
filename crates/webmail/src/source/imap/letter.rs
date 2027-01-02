@@ -6,12 +6,15 @@ use async_imap::imap_proto::{
 };
 use mail_parser::{AddressList, DateTime, Encoding, MessageParser};
 
+use super::parts::parts;
 use super::quote::plain;
 use crate::source::text::{TextPart, address, header};
-use crate::source::{Flag, Letter, Person};
+use crate::source::{Flag, Letter, Opened, Person};
 
 pub(super) const FIELD_BYTES: usize = 8192;
+pub(super) const WHOLE_FIELD_BYTES: usize = 32 * 1024;
 const PEOPLE_MAX: usize = 20;
+const EVERYONE_MAX: usize = 500;
 const NO_MAILBOX: &str = "MISSING_MAILBOX";
 const NO_DOMAIN: &str = "MISSING_DOMAIN";
 const MASK: &str = "\u{e000}";
@@ -59,6 +62,50 @@ fn fill_from_field(letter: &mut Letter, field: &[u8]) {
     if let Some(to) = fields.to() {
         letter.to = people_of_field(to, is_cut);
         letter.to.truncate(PEOPLE_MAX);
+    }
+}
+
+pub(super) fn fill_whole(opened: &mut Opened, line: &[u8], attributes: &[AttributeValue<'_>]) {
+    for attribute in attributes {
+        match attribute {
+            AttributeValue::Uid(uid) => opened.uid = *uid,
+            AttributeValue::Rfc822Size(size) => opened.size = *size,
+            AttributeValue::BodyStructure(body) => {
+                (opened.text, opened.parts) = parts(line, body);
+            }
+            AttributeValue::BodySection {
+                data: Some(data), ..
+            } => fill_from_whole_field(opened, &plain(line, data)),
+            _ => {}
+        }
+    }
+}
+
+fn fill_from_whole_field(opened: &mut Opened, field: &[u8]) {
+    let is_cut = field.len() >= WHOLE_FIELD_BYTES;
+    let field = masked(field);
+    let Some(fields) = MessageParser::new().parse_headers(&field) else {
+        return;
+    };
+    if let Some(subject) = fields.subject() {
+        opened.subject = header(unmasked(subject).as_bytes());
+    }
+    if let Some(from) = fields.from() {
+        opened.from = people_of_field(from, is_cut).into_iter().next();
+    }
+    if let Some(date) = fields.date().filter(DateTime::is_valid) {
+        opened.sent = Some(DateTime::from_timestamp(date.to_timestamp()).to_rfc3339());
+    }
+    for (addresses, people) in [
+        (fields.to(), &mut opened.to),
+        (fields.cc(), &mut opened.cc),
+        (fields.reply_to(), &mut opened.reply_to),
+    ] {
+        if let Some(addresses) = addresses {
+            *people = people_of_field(addresses, is_cut);
+            opened.has_more_people |= is_cut || people.len() > EVERYONE_MAX;
+            people.truncate(EVERYONE_MAX);
+        }
     }
 }
 
@@ -165,7 +212,7 @@ fn has_attachments(body: &BodyStructure<'_>) -> bool {
     }
 }
 
-fn is_attached(common: &BodyContentCommon<'_>) -> bool {
+pub(super) fn is_attached(common: &BodyContentCommon<'_>) -> bool {
     let disposition = common.disposition.as_ref();
     disposition.is_some_and(|one| one.ty.eq_ignore_ascii_case("attachment"))
 }
@@ -198,7 +245,7 @@ fn text_part(body: &BodyStructure<'_>, path: &str) -> Option<TextPart> {
     }
 }
 
-fn encoding(part: &BodyContentSinglePart<'_>) -> Encoding {
+pub(super) fn encoding(part: &BodyContentSinglePart<'_>) -> Encoding {
     match &part.transfer_encoding {
         ContentEncoding::Base64 => Encoding::Base64,
         ContentEncoding::QuotedPrintable => Encoding::QuotedPrintable,
@@ -206,7 +253,7 @@ fn encoding(part: &BodyContentSinglePart<'_>) -> Encoding {
     }
 }
 
-fn charset(params: &BodyParams<'_>) -> String {
+pub(super) fn charset(params: &BodyParams<'_>) -> String {
     let mut params = params.iter().flatten();
     params
         .find(|(name, _)| name.eq_ignore_ascii_case("charset"))
@@ -351,6 +398,40 @@ mod tests {
         for nothing in [&b""[..], b"\r\n", b"Subject:\r\n\r\n", b"From: \r\n\r\n"] {
             assert_eq!(with_field(nothing), Letter::default());
         }
+    }
+
+    #[test]
+    fn an_open_letter_names_everyone_it_was_sent_to() {
+        let mut opened = Opened::default();
+        for field in [
+            "From: Anna <anna@example.org>\r\n\r\n",
+            "To: a@example.org, Boris <b@example.org>\r\n\r\n",
+            "Cc: c@example.org\r\n\r\n",
+            "Reply-To: =?utf-8?B?0JDQvdC90LA=?= <d@example.org>\r\n\r\n",
+            "Subject: Hi\r\n\r\n",
+            "Date: Fri, 1 Jan 2027 03:04:05 +0300\r\n\r\n",
+        ] {
+            fill_from_whole_field(&mut opened, field.as_bytes());
+        }
+        let wanted = Opened {
+            from: Some(person("Anna", "anna@example.org")),
+            to: vec![
+                person("", "a@example.org"),
+                person("Boris", "b@example.org"),
+            ],
+            cc: vec![person("", "c@example.org")],
+            reply_to: vec![person("Анна", "d@example.org")],
+            subject: "Hi".to_owned(),
+            sent: Some("2027-01-01T00:04:05Z".to_owned()),
+            ..Opened::default()
+        };
+        assert_eq!(opened, wanted);
+        let many = format!(
+            "Cc: {}a@example.org\r\n\r\n",
+            "a@example.org,".repeat(EVERYONE_MAX)
+        );
+        fill_from_whole_field(&mut opened, many.as_bytes());
+        assert!(opened.has_more_people && opened.cc.len() == EVERYONE_MAX);
     }
 
     #[test]

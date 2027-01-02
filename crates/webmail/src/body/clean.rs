@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ammonia::{Builder, UrlRelative};
@@ -116,39 +116,62 @@ pub(crate) struct Picture {
 
 pub(crate) type Pictures = HashMap<String, Picture>;
 
-pub(super) fn cleaned(html: &str, pictures: &Pictures, until: Instant) -> Option<Cleaned> {
+#[derive(Default)]
+struct Seen {
+    pictures: Pictures,
+    is_remote: AtomicBool,
+    used: Mutex<BTreeSet<String>>,
+}
+
+impl Seen {
+    fn own(&self, address: &str) -> Option<&Picture> {
+        let (scheme, name) = address.trim().split_once(':')?;
+        if !scheme.eq_ignore_ascii_case("cid") {
+            return None;
+        }
+        let name = percent_decode_str(name).decode_utf8().ok()?;
+        self.pictures.get(&*name)
+    }
+
+    fn named(&self, address: &str) -> Option<String> {
+        if is_from_the_internet(address) {
+            self.is_remote.store(true, Ordering::Relaxed);
+        }
+        self.own(address).map(|_| address.to_owned())
+    }
+
+    fn placed(&self, address: &str) -> Option<String> {
+        let picture = self.own(address)?;
+        self.used.lock().ok()?.insert(picture.path.clone());
+        Some(picture.address.clone())
+    }
+}
+
+pub(super) fn cleaned(html: &str, pictures: Pictures, until: Instant) -> Option<Cleaned> {
     if !limits::fits(html, until) {
         return None;
     }
-    let is_remote = AtomicBool::new(false);
-    let first = rules(|address| {
-        if is_from_the_internet(address) {
-            is_remote.store(true, Ordering::Relaxed);
-        }
-        own(address, pictures).map(|_| address.to_owned())
+    let seen = Arc::new(Seen {
+        pictures,
+        ..Seen::default()
     });
+    let own = seen.clone();
+    let first = rules(move |address| own.named(address));
     let first = first.clean(html).to_string();
     let noted = with_real_addresses(&first, REAL);
-    let used = Mutex::new(BTreeSet::new());
-    let html = {
-        let mut last = rules(|address| {
-            let picture = own(address, pictures)?;
-            if let Ok(mut used) = used.lock() {
-                used.insert(picture.path.clone());
-            }
-            Some(picture.address.clone())
-        });
-        last.allowed_classes(HashMap::from([("span", HashSet::from([REAL]))]));
-        last.clean(&noted).to_string()
-    };
+    let own = seen.clone();
+    let mut last = rules(move |address| own.placed(address));
+    last.allowed_classes(HashMap::from([("span", HashSet::from([REAL]))]));
+    let html = last.clean(&noted).to_string();
+    let pictures = seen.used.lock().ok()?.clone();
     Some(Cleaned {
         html,
-        has_remote_pictures: is_remote.into_inner(),
-        pictures: used.into_inner().unwrap_or_default(),
+        has_remote_pictures: seen.is_remote.load(Ordering::Relaxed),
+        pictures,
     })
 }
 
-fn rules<'a>(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'a) -> Builder<'a> {
+fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Builder<'static> {
     let mut rules = Builder::empty();
     rules
         .tags(TAGS.into_iter().chain(MORE_TAGS).collect())
@@ -196,15 +219,6 @@ fn is_from_the_internet(address: &str) -> bool {
     ["http:", "https:", "//"]
         .iter()
         .any(|start| address.starts_with(start))
-}
-
-fn own<'a>(address: &str, pictures: &'a Pictures) -> Option<&'a Picture> {
-    let (scheme, name) = address.trim().split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("cid") {
-        return None;
-    }
-    let name = percent_decode_str(name).decode_utf8().ok()?;
-    pictures.get(&*name)
 }
 
 fn is_measure(value: &str) -> bool {
@@ -299,7 +313,7 @@ mod tests {
         };
         let pictures = HashMap::from([("logo@example.org".to_owned(), picture)]);
         let until = Instant::now() + Duration::from_secs(60);
-        let cleaned = cleaned(html, &pictures, until).unwrap();
+        let cleaned = cleaned(html, pictures, until).unwrap();
         checking::assert_is_harmless(&cleaned.html, PICTURE);
         cleaned
     }
@@ -437,6 +451,6 @@ mod tests {
     #[test]
     fn a_letter_over_the_limits_is_not_cleaned() {
         let until = Instant::now() + Duration::from_secs(60);
-        assert!(cleaned(&"<div>".repeat(300), &Pictures::new(), until).is_none());
+        assert!(cleaned(&"<div>".repeat(300), Pictures::new(), until).is_none());
     }
 }
