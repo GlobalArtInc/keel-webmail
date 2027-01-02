@@ -311,5 +311,9 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Every key of the client is in the published release
+      - name: Every key of the client has its words in the repository
         run: node frontend/tools/words-check.mjs
+
+      - name: A warning when the published release says otherwise
+        if: ${{ !cancelled() }}
+        run: node frontend/tools/words-drift.mjs

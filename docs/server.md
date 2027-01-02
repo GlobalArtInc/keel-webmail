@@ -68,9 +68,10 @@ start, and only the API answers. A commit with a release tag holds the page.
 the licence of its fonts and the packed twins, and the next `cargo build` takes it in.
 `hack/smoke.sh <binary>` checks that a program shows it.
 
-**Release.** The version is the same in `Cargo.toml` and in `frontend/package.json`. The workflow `release`
-is started by hand on `main` and refuses when the tag `v<version>` exists or the CI of the commit is not
-green. It builds the page with the words published at that moment, checks a program built with it, puts
+**Release.** Before it, run `pnpm words` in `frontend/` and merge what changed into `main`, see "Words" in
+[client.md](client.md). The version is the same in `Cargo.toml` and in `frontend/package.json`. The workflow
+`release` is started by hand on `main` and refuses when the tag `v<version>` exists or the CI of the commit
+is not green. It builds the page with the words of that commit, checks a program built with it, puts
 the page into a commit on top of `main` and pushes the tag `v<version>` on that commit. Nothing is pushed
 to `main`.
 
