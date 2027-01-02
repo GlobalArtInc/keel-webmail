@@ -33,6 +33,8 @@ pub(crate) struct Me {
     pub(crate) address: String,
     #[serde(rename = "box")]
     pub(crate) number: String,
+    #[serde(default)]
+    pub(crate) can_send: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -215,6 +217,95 @@ impl Act {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Quote {
+    pub(crate) text: String,
+    pub(crate) is_cut: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Send {
+    number: String,
+    #[schemars(length(max = 100))]
+    to: Vec<Recipient>,
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    cc: Vec<Recipient>,
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    bcc: Vec<Recipient>,
+    #[schemars(length(max = 1000))]
+    subject: String,
+    text: String,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    uploads: Vec<String>,
+    answers: Option<Answers>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Recipient {
+    #[serde(default)]
+    #[schemars(length(max = 1000))]
+    name: String,
+    address: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Answers {
+    kind: AnswerKind,
+    folder: String,
+    uid_validity: u32,
+    uid: NonZeroU32,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    parts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AnswerKind {
+    Reply,
+    Forward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SentState {
+    Sending,
+    Sent,
+    SentWithoutCopy,
+    Unknown,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Sent {
+    pub(crate) state: SentState,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(dead_code, reason = "files are not taken yet")]
+pub(crate) struct NewUpload {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: u32,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "files are not taken yet")]
+pub(crate) struct Upload {
+    upload: String,
+    received: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
@@ -231,22 +322,39 @@ pub(crate) enum Code {
     NoTrash,
     FolderChanged,
     TooManyStreams,
+    NoSending,
+    RecipientsRefused,
+    LetterRefused,
+    LetterTooLarge,
+    TryLater,
+    NoRoom,
+    UploadGone,
+    OriginalGone,
     Internal,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failure {
     code: Code,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipients: Option<Vec<String>>,
 }
 
 impl Failure {
     pub(crate) fn too_many(wait: Duration) -> Self {
         Self {
-            code: Code::TooManyAttempts,
             retry_after: Some(wait.as_secs() + 1),
+            ..Self::from(Code::TooManyAttempts)
+        }
+    }
+
+    pub(crate) fn of_recipients(addresses: Vec<String>) -> Self {
+        Self {
+            recipients: Some(addresses),
+            ..Self::from(Code::RecipientsRefused)
         }
     }
 
@@ -259,11 +367,19 @@ impl Failure {
             Code::BadRequest => StatusCode::BAD_REQUEST,
             Code::WrongOrigin => StatusCode::FORBIDDEN,
             Code::NotFound | Code::NoFolder => StatusCode::NOT_FOUND,
-            Code::FolderChanged | Code::NoTrash => StatusCode::CONFLICT,
+            Code::FolderChanged | Code::NoTrash | Code::NoSending | Code::OriginalGone => {
+                StatusCode::CONFLICT
+            }
+            Code::UploadGone => StatusCode::GONE,
+            Code::LetterTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Code::RecipientsRefused | Code::LetterRefused => StatusCode::UNPROCESSABLE_ENTITY,
             Code::WrongMethod => StatusCode::METHOD_NOT_ALLOWED,
             Code::SignInFailed | Code::SignedOut => StatusCode::UNAUTHORIZED,
             Code::TooManyAttempts | Code::TooManyStreams => StatusCode::TOO_MANY_REQUESTS,
-            Code::MailUnavailable | Code::TooSlow => StatusCode::SERVICE_UNAVAILABLE,
+            Code::MailUnavailable | Code::TooSlow | Code::TryLater => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Code::NoRoom => StatusCode::INSUFFICIENT_STORAGE,
             Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -274,6 +390,7 @@ impl From<Code> for Failure {
         Self {
             code,
             retry_after: None,
+            recipients: None,
         }
     }
 }

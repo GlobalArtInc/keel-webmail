@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Send",
+  "type": "object",
+  "properties": {
+    "answers": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Answers"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "bcc": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Recipient"
+      },
+      "maxItems": 100
+    },
+    "cc": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Recipient"
+      },
+      "maxItems": 100
+    },
+    "number": {
+      "type": "string"
+    },
+    "subject": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "text": {
+      "type": "string"
+    },
+    "to": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Recipient"
+      },
+      "maxItems": 100
+    },
+    "uploads": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "maxItems": 20
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "number",
+    "to",
+    "subject",
+    "text"
+  ],
+  "$defs": {
+    "AnswerKind": {
+      "type": "string",
+      "enum": [
+        "reply",
+        "forward"
+      ]
+    },
+    "Answers": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AnswerKind"
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "maxItems": 20
+        },
+        "uid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "uidValidity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "folder",
+        "uidValidity",
+        "uid"
+      ]
+    },
+    "Recipient": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "default": "",
+          "maxLength": 1000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "address"
+      ]
+    }
+  }
+}

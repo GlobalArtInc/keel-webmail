@@ -5,6 +5,7 @@ mod fetching;
 mod listen;
 mod opening;
 mod reading;
+mod sending;
 mod showing;
 mod visitor;
 pub(crate) mod wire;
@@ -43,6 +44,7 @@ use visitor::{Visitor, admit};
 use wire::{Code, Failure, Me, SignIn};
 
 const BODY_MAX: usize = 16 * 1024;
+const SEND_MAX: usize = 512 * 1024;
 const PASSWORD_MAX: usize = 1024;
 const FAILS_AFTER: Duration = Duration::from_secs(3);
 
@@ -154,9 +156,20 @@ pub(crate) fn router(app: App) -> Router {
         .route("/api/m/{box}/letter/body", get(opening::body))
         .route("/api/m/{box}/letter/part", get(fetching::part))
         .route("/api/m/{box}/letter/raw", get(fetching::raw))
+        .route("/api/m/{box}/letter/text", get(opening::quote))
         .route("/api/m/{box}/letters", get(reading::letters))
         .route("/api/m/{box}/letters/changes", get(reading::changes))
         .route("/api/m/{box}/letters/act", post(acting::act))
+        .route(
+            "/api/m/{box}/send",
+            post(sending::send).layer(DefaultBodyLimit::max(SEND_MAX)),
+        )
+        .route("/api/m/{box}/uploads", post(sending::new_upload))
+        .route("/api/m/{box}/uploads/{upload}", post(sending::upload_piece))
+        .route(
+            "/api/m/{box}/uploads/{upload}/remove",
+            post(sending::remove_upload),
+        )
         .method_not_allowed_fallback(wrong_method);
     let whole = if shared.base.is_root() {
         api
@@ -238,6 +251,7 @@ async fn sign_in(
     let me = Me {
         address: mailbox,
         number,
+        can_send: false,
     };
     let mut response = Json(me).into_response();
     let headers = response.headers_mut();
@@ -330,5 +344,6 @@ async fn seen(app: &App, headers: &HeaderMap) -> Result<Me, Failure> {
     Ok(Me {
         address: session.address.to_string(),
         number: session.number,
+        can_send: false,
     })
 }
