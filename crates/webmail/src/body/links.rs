@@ -1,18 +1,17 @@
+use std::net::Ipv4Addr;
+use std::ops::Range;
+
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use super::visible::{Place, Visible};
-use crate::source::is_hidden;
+use super::visible::{BREAK, DOTS, Visible, is_narrow, is_of_address, is_unseen};
 
 pub(super) const REAL: &str = "real";
 const HOST_MAX: usize = 1000;
 const SHOWN_MAX: usize = 100;
-const RECIPIENTS_MAX: usize = 10;
+const LIST_MAX: usize = 200;
 const INTERNATIONAL: &str = "xn--";
-const DOTS: [char; 4] = ['\u{2024}', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
-const AROUND: [char; 16] = [
-    '(', ')', '<', '>', '[', ']', '{', '}', '"', '\'', ',', ';', '.', ':', '!', '?',
-];
+const PATH: [char; 4] = ['/', '?', '#', '\\'];
 
 pub(super) fn target(address: &str) -> Option<Url> {
     let url = Url::parse(address.trim()).ok()?;
@@ -25,51 +24,60 @@ pub(super) fn target(address: &str) -> Option<Url> {
 }
 
 struct Link {
-    url: Option<Url>,
-    from: Place,
+    url: Url,
+    runs: Range<usize>,
+    end: usize,
 }
 
 pub(super) fn with_real_addresses(html: &str) -> String {
+    let (visible, links) = read(html);
     let mut out = String::with_capacity(html.len() + html.len() / 16);
-    let mut visible = Visible::default();
-    let mut links: Vec<Link> = Vec::new();
-    let mut rest = html;
-    while let Some(at) = rest.find('<') {
-        let (text, from_tag) = rest.split_at(at);
-        let (tag, after) = from_tag.split_at(tag_end(from_tag));
-        out.push_str(text);
-        out.push_str(tag);
-        if !links.is_empty() {
-            visible.add(plain(text));
+    let mut done = 0;
+    for Link { url, runs, end } in links {
+        if let Some(real) = concealed(visible.of(runs).as_deref(), &url) {
+            out.push_str(&html[done..end]);
+            out.push_str(&noted(&real));
+            done = end;
         }
+    }
+    out.push_str(&html[done..]);
+    out
+}
+
+fn read(html: &str) -> (Visible, Vec<Link>) {
+    let mut visible = Visible::default();
+    let mut links = Vec::new();
+    let mut open: Vec<(Option<Url>, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(from) = html[at..].find('<').map(|from| at + from) {
+        visible.add(&plain(&html[at..from]));
+        at = from + tag_end(&html[from..]);
+        let tag = &html[from..at];
         match name(tag) {
             "/a" => {
-                visible.leave();
-                if let Some(Link { url, from }) = links.pop() {
-                    let real = url.and_then(|url| concealed(visible.since(from).as_deref(), &url));
-                    out.extend(real.map(|real| noted(&real)));
-                }
-                if links.is_empty() {
-                    visible.forget();
-                }
-            }
-            name if name.starts_with('/') => visible.leave(),
-            name => {
-                visible.enter(name, tag);
-                if name == "a" {
+                visible.leave("a");
+                if let Some((Some(url), from)) = open.pop() {
                     links.push(Link {
-                        url: attribute(tag, "href").and_then(|address| target(&address)),
-                        from: visible.here(),
+                        url,
+                        runs: from..visible.here(),
+                        end: at,
                     });
-                } else if name == "img" && !links.is_empty() {
-                    visible.add(attribute(tag, "alt").unwrap_or_default());
                 }
             }
+            "a" => {
+                visible.enter("a", tag);
+                let url = attribute(tag, "href").and_then(|address| target(&address));
+                open.push((url, visible.here()));
+            }
+            "img" => visible.add(&attribute(tag, "alt").unwrap_or_default()),
+            name => match name.strip_prefix('/') {
+                Some(name) => visible.leave(name),
+                None => visible.enter(name, tag),
+            },
         }
-        rest = after;
     }
-    out.push_str(rest);
-    out
+    visible.add(&plain(&html[at..]));
+    (visible, links)
 }
 
 pub(super) fn note(shown: &str, url: &Url) -> Option<String> {
@@ -128,52 +136,98 @@ pub(super) fn escaped(text: &str) -> String {
 }
 
 struct Real {
-    text: String,
+    addresses: Vec<String>,
+    is_mail: bool,
     is_international: bool,
 }
 
 impl Real {
     fn of(url: &Url) -> Option<Self> {
-        let text = match url.scheme() {
-            "mailto" => recipients(url),
-            _ => url.host_str()?.to_owned(),
+        let is_mail = url.scheme() == "mailto";
+        let addresses = match is_mail {
+            true => recipients(url),
+            false => vec![url.host_str()?.to_owned()],
         };
-        let mut labels = text.split(['.', '@', ' ', ',']);
+        let mut labels = addresses.iter().flat_map(|one| one.split(['.', '@']));
         let is_international = labels.any(|label| label.starts_with(INTERNATIONAL));
-        (!text.is_empty()).then_some(Self {
-            text,
+        (!addresses.is_empty()).then_some(Self {
+            addresses,
+            is_mail,
             is_international,
         })
     }
 
     fn is_concealed_by(&self, word: &str) -> bool {
-        let word = word.trim_matches(AROUND);
-        let named = match word.split_once("://") {
-            Some((_, address)) if authority(address).contains('@') => return true,
-            Some((_, address)) => host(address),
-            None if word.contains('@') => mailbox(word.strip_prefix("mailto:").unwrap_or(word)),
-            None => host(word),
-        };
-        named.is_some_and(|named| {
-            let is_same = match named.contains('@') {
-                true => named.eq_ignore_ascii_case(&self.text),
-                false => is_same(&named, &self.text),
-            };
-            self.is_international || !is_same
+        let mut rest = word;
+        let mut is_led = false;
+        while let Some(from) = rest.find(is_of_address) {
+            let (before, own) = rest.split_at(from);
+            let end = own.find(|mark: char| !is_of_address(mark));
+            let (own, after) = own.split_at(end.unwrap_or(own.len()));
+            let names = self.names(own);
+            let is_other = |name: &String| self.is_international || !self.is(name);
+            if names.iter().any(is_other) {
+                return true;
+            }
+            is_led |= before.ends_with("://") || !names.is_empty();
+            if is_led && after.starts_with(PATH) {
+                return false;
+            }
+            rest = after;
+        }
+        false
+    }
+
+    fn names(&self, text: &str) -> Vec<String> {
+        match mailbox(text).filter(|_| self.is_mail) {
+            Some(own) => vec![own],
+            None => {
+                let parts = text.split(['@', '+']).flat_map(|part| part.split(".."));
+                parts.filter_map(host).collect()
+            }
+        }
+    }
+
+    fn is(&self, name: &str) -> bool {
+        self.addresses.iter().all(|address| {
+            let domain = address.rsplit('@').next().unwrap_or(address);
+            match name.contains('@') {
+                true => name.eq_ignore_ascii_case(address),
+                false => is_same(name, domain),
+            }
         })
+    }
+
+    fn shown(&self) -> String {
+        let mut shown = String::new();
+        for (at, address) in self.addresses.iter().enumerate() {
+            let own = ending(address);
+            if at > 0 {
+                if shown.chars().count() + own.chars().count() > LIST_MAX {
+                    return format!("{shown}, +{}", self.addresses.len() - at);
+                }
+                shown.push_str(", ");
+            }
+            shown.push_str(&own);
+        }
+        shown
     }
 }
 
 fn concealed(shown: Option<&[String]>, url: &Url) -> Option<String> {
     let real = Real::of(url)?;
     let is_concealed = |text: &String| {
-        let seen: String = text.chars().filter(|mark| !is_unseen(*mark)).collect();
-        let joined: String = seen.chars().filter(|mark| !is_narrow(*mark)).collect();
+        let seen = text.chars().filter(|mark| !is_unseen(*mark));
+        let seen = seen.map(|mark| if DOTS.contains(&mark) { '.' } else { mark });
+        let seen: String = seen.collect();
+        let joined = seen.chars();
+        let joined = joined.filter(|mark| !is_narrow(*mark) && *mark != BREAK);
+        let joined: String = joined.collect();
         let mut words = seen.split_whitespace().chain(joined.split_whitespace());
         words.any(|word| real.is_concealed_by(word))
     };
     let is_other = shown.is_none_or(|texts| texts.iter().any(is_concealed));
-    is_other.then(|| ending(&real.text))
+    is_other.then(|| real.shown())
 }
 
 fn ending(text: &str) -> String {
@@ -183,77 +237,51 @@ fn ending(text: &str) -> String {
     }
 }
 
-fn is_unseen(mark: char) -> bool {
-    is_hidden(mark)
-        || mark.is_control() && !mark.is_whitespace()
-        || matches!(
-            mark,
-            '\u{ad}'
-                | '\u{34f}'
-                | '\u{115f}'..='\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{2061}'..='\u{206f}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
-}
-
-fn is_narrow(mark: char) -> bool {
-    matches!(mark, '\u{2004}'..='\u{200a}' | '\u{202f}' | '\u{205f}')
-}
-
-fn recipients(url: &Url) -> String {
-    let mut all = percent_decode_str(url.path())
-        .decode_utf8_lossy()
-        .into_owned();
-    for (name, value) in url.query_pairs() {
-        if ["to", "cc", "bcc"]
-            .iter()
-            .any(|own| name.eq_ignore_ascii_case(own))
-        {
-            all.push(',');
-            all.push_str(&value);
-        }
+fn recipients(url: &Url) -> Vec<String> {
+    let path = percent_decode_str(url.path()).decode_utf8_lossy();
+    let mut lists = vec![path.into_owned()];
+    for field in ["to", "cc", "bcc"] {
+        let own = url.query_pairs();
+        let own = own.filter(|(name, _)| name.eq_ignore_ascii_case(field));
+        lists.extend(own.map(|(_, list)| list.into_owned()));
     }
-    all.retain(|mark| !mark.is_control() && !is_unseen(mark));
-    let each = all.rsplit(',').map(str::trim).filter(|one| !one.is_empty());
-    let last = each.map(|one| mailbox(one).unwrap_or_else(|| one.to_owned()));
-    let mut last: Vec<String> = last.take(RECIPIENTS_MAX).collect();
-    last.reverse();
-    last.join(", ")
+    let each = lists.iter().flat_map(|list| list.split(','));
+    let each = each.map(|one| {
+        let seen = one.chars().filter(|mark| !mark.is_control());
+        seen.filter(|mark| !is_unseen(*mark)).collect::<String>()
+    });
+    let each = each.map(|one| match one.trim().rsplit_once('@') {
+        Some((name, domain)) => format!("{name}@{}", normal(domain)),
+        None => one.trim().to_owned(),
+    });
+    each.filter(|one| !one.is_empty()).collect()
 }
 
-fn mailbox(address: &str) -> Option<String> {
-    let (name, domain) = address.rsplit_once('@')?;
+fn mailbox(text: &str) -> Option<String> {
+    let (name, domain) = text.rsplit_once('@')?;
     Some(format!("{name}@{}", host(domain)?))
 }
 
-fn authority(address: &str) -> &str {
-    let end = address.find(['/', '?', '#', '\\']);
-    &address[..end.unwrap_or(address.len())]
+fn host(text: &str) -> Option<String> {
+    let mut host = text.trim_matches(['.', '-', '_']);
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Some(host.to_owned());
+    }
+    loop {
+        let (before, last) = host.rsplit_once('.')?;
+        if last.chars().count() > 1 && last.chars().any(char::is_alphabetic) {
+            return Some(normal(host));
+        }
+        host = before;
+    }
 }
 
-fn host(address: &str) -> Option<String> {
-    let host = authority(address).split(':').next()?.replace(DOTS, ".");
-    let (before, last) = host.rsplit_once('.')?;
-    let is_name = !before.is_empty()
-        && last.chars().count() > 1
-        && last
-            .chars()
-            .all(|mark| mark.is_alphabetic() || mark == '-' || mark.is_ascii_digit())
-        && last.chars().any(char::is_alphabetic);
-    if !is_name {
-        return None;
-    }
-    let known = (host.len() <= HOST_MAX).then(|| Url::parse(&format!("https://{host}/")));
+fn normal(host: &str) -> String {
+    let is_host = host.len() <= HOST_MAX && !host.contains(['/', '?', '#', '\\', ':', '@']);
+    let known = is_host.then(|| Url::parse(&format!("https://{host}/")));
     let known = known.and_then(Result::ok);
     let known = known.and_then(|url| url.host_str().map(str::to_owned));
-    Some(known.unwrap_or(host))
+    known.unwrap_or_else(|| host.to_owned())
 }
 
 fn is_same(shown: &str, real: &str) -> bool {
@@ -417,7 +445,81 @@ mod tests {
                 "mailto:Boss@bank.example?subject=a",
                 None,
             ),
+            (
+                "\u{ab}https://bank.example\u{bb}",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "https://bank.example\u{2026}",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "\u{2192}bank.example%",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "bank.example..a",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "bank.example.1",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "news/bank.example",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            (
+                "https://evil.example:a@bank.example/",
+                "https://evil.example",
+                Some("evil.example"),
+            ),
+            ("192.0.2.1", "https://evil.example", Some("evil.example")),
+            (
+                "boss@bank.example",
+                "mailto:thief@bank.example",
+                Some("thief@bank.example"),
+            ),
+            (
+                "bank.example",
+                "mailto:thief@evil.example?cc=a@news.bank.example",
+                Some("thief@evil.example, a@news.bank.example"),
+            ),
+            (
+                "boss@bank.example",
+                "mailto:?bcc=c@bank.example&cc=b@bank.example&to=a@evil.example",
+                Some("a@evil.example, b@bank.example, c@bank.example"),
+            ),
+            ("bank.example", "mailto:boss@bank.example", None),
+            (
+                "anna+news@bank.example",
+                "mailto:anna+news@bank.example",
+                None,
+            ),
+            ("boss@bank.example", "https://bank.example", None),
+            (
+                "http://192.0.2.1/login.html",
+                "http://192.0.2.1/login.html",
+                None,
+            ),
+            (
+                "http://intranet/report.pdf",
+                "http://intranet/report.pdf",
+                None,
+            ),
+            (
+                "\u{201c}https://bank.example:8080/login.html?a=b.cc\u{201d}",
+                "https://bank.example:8080/login.html",
+                None,
+            ),
             ("Read more...", "https://evil.example", None),
+            ("Read more...here", "https://evil.example", None),
             ("1.5 and 3.14", "https://evil.example", None),
             ("", "https://evil.example", None),
         ] {
@@ -450,6 +552,11 @@ mod tests {
             "<b>bank<small><small><small> </small></small></small>.example</b>",
             "<font size=\"7\">bank<font size=\"1\"> </font>.example</font>",
             "<i style=\"font-size:90px\">!</i> bank<b style=\"font-size:1px\"> </b>.example",
+            "https://bank.example<br>\u{2192} Open",
+            "<div>bank.example</div><div>Open</div>",
+            "<table><tr><td>bank</td><td>.example</td></tr></table>",
+            "bank.example<span style=\"color:transparent\">%</span>",
+            "bank.example<small>.1</small>",
         ] {
             let html = format!("<a href=\"https://evil.example/\">{shown}</a>");
             assert_eq!(all_told(&html), ["evil.example"], "{shown}");
@@ -467,6 +574,38 @@ mod tests {
             "a ".repeat(3000)
         );
         assert_eq!(all_told(&long), ["evil.example"]);
+    }
+
+    #[test]
+    fn an_address_made_of_a_link_and_what_touches_it_is_one_address() {
+        let link = |text: &str| format!("<a href=\"https://evil.example/\">{text}</a>");
+        let tiny = "<i style=\"font-size:1px\"> x </i>";
+        for (html, count) in [
+            (format!("{}{}", link("https://bank"), link(".example")), 2),
+            (format!("{}<b>{}</b>", link("bank."), link("example")), 2),
+            (format!("{}{tiny}{}", link("bank"), link(".example")), 2),
+            (format!("{}\u{200a}.example", link("bank")), 1),
+            (format!("bank<span>.</span>{}", link("example")), 1),
+            (format!("See {}.</p><p>More", link("here")), 0),
+            (format!("See {}.<br>More", link("here")), 0),
+            (format!("{}, {}", link("bank"), link(".example")), 0),
+            (format!("{}.", link("evil.example")), 0),
+            (format!("www.{}/a.html", link("evil.example")), 0),
+        ] {
+            assert_eq!(all_told(&html), vec!["evil.example"; count], "{html}");
+        }
+    }
+
+    #[test]
+    fn the_first_recipient_is_always_shown() {
+        let (first, last) = ("c".repeat(110), "b@bank.example,".repeat(30));
+        let address = format!("mailto:{first}@evil.example?cc={last}");
+        let told = told("b@bank.example", &address).unwrap();
+        assert!(
+            told.starts_with("…c") && told.contains("c@evil.example, b@bank.example"),
+            "{told}"
+        );
+        assert!(told.ends_with(", +24"), "{told}");
     }
 
     #[test]

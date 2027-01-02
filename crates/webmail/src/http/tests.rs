@@ -1282,7 +1282,16 @@ async fn only_so_many_downloads_of_a_session_are_open_at_one_time() {
     let refused = site.get(&path, &jar).await;
     assert_eq!(refused.code(), (429, "too_many_streams"));
     open.pop();
-    assert_eq!(site.open(&path, &jar).await.status(), 200);
+    open.push(site.open(&path, &jar).await);
+    let part = format!("{own}/letter/part?{}&part=2", about(7));
+    let leave = async {
+        sleep(Duration::from_secs(1)).await;
+        site.post("/api/sign-out", &jar).await;
+        open.clear();
+    };
+    let (raw, part, ()) = tokio::join!(site.get(&path, &jar), site.get(&part, &jar), leave);
+    assert_eq!(raw.code(), SIGNED_OUT);
+    assert_eq!(part.code(), SIGNED_OUT);
 }
 
 #[tokio::test(start_paused = true)]

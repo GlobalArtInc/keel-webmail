@@ -29,7 +29,7 @@ body{margin:16px;font:14px/1.5 system-ui,sans-serif;color:#1b1b1f;background:#ff
 overflow-wrap:anywhere}\
 img,table{max-width:100%}\
 pre,.text{white-space:pre-wrap}\
-.real{all:initial;direction:ltr;unicode-bidi:isolate-override;margin:0 4px;padding:0 5px;border-radius:4px;\
+.real{all:initial;position:relative;direction:ltr;unicode-bidi:isolate-override;margin:0 4px;padding:0 5px;border-radius:4px;\
 font:12px/1.5 system-ui,sans-serif;color:#7a3e00;background:#fff0d6;overflow-wrap:anywhere}";
 
 pub(crate) struct Turns {

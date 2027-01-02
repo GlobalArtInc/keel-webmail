@@ -216,6 +216,11 @@ fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Bu
                 let value = value.trim();
                 style::is_color_of_an_attribute(value).then_some(Cow::Borrowed(value))
             }
+            ("font", "size") => {
+                let size = value.trim();
+                let step = size.strip_prefix(['+', '-']).unwrap_or(size);
+                is_measure(step).then_some(Cow::Borrowed(value))
+            }
             (_, name) if NUMBERS.contains(&name) => {
                 is_measure(value).then_some(Cow::Borrowed(value))
             }
@@ -387,6 +392,10 @@ mod tests {
                 "<p>a</p>",
             ),
             ("<td height=900>a</td>", "a"),
+            (
+                "<font size=+1>a</font><font size=+url(a)>b</font>",
+                "<font size=\"+1\">a</font><font>b</font>",
+            ),
             ("<table height=900></table>", "<table></table>"),
             (
                 "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript>a",

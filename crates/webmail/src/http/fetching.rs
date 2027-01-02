@@ -98,13 +98,11 @@ impl Reading {
         if self.is_over {
             return Ok(None);
         }
-        if self.from > 0 {
-            self.ticket = self.app.connections.ticket();
-            let name = self.session.name;
-            let lasts = self.app.stored(move |sessions, _| sessions.lasts(&name));
-            if !lasts.await? {
-                return Err(Code::SignedOut.into());
-            }
+        self.ticket = self.app.connections.ticket();
+        let name = self.session.name;
+        let lasts = self.app.stored(move |sessions, _| sessions.lasts(&name));
+        if !lasts.await? {
+            return Err(Code::SignedOut.into());
         }
         let piece = piece(
             &self.app,

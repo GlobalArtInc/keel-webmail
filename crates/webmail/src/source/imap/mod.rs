@@ -520,11 +520,11 @@ impl Mailbox for Open {
                 return;
             }
             for attribute in attributes {
-                if let AttributeValue::BodySection {
-                    data: Some(data), ..
-                } = attribute
-                {
-                    found = Some(plain(line, data).into_owned());
+                if let AttributeValue::BodySection { data, .. } = attribute {
+                    found = match data {
+                        Some(data) => Some(plain(line, data).into_owned()),
+                        None => (from == 0).then(Vec::new),
+                    };
                 }
             }
         })
@@ -1114,7 +1114,8 @@ mod tests {
                 "UID FETCH 7 (UID BODY.PEEK[1.2]<0.262144>)" => "{3}\r\na\\b",
                 "UID FETCH 7 (UID BODY.PEEK[]<262144.262144>)" => "\"a\\\\b\"",
                 "UID FETCH 7 (UID BODY.PEEK[1.2]<524288.262144>)" => "\"\"",
-                "UID FETCH 7 (UID BODY.PEEK[2]<262144.262144>)" => "NIL",
+                "UID FETCH 7 (UID BODY.PEEK[2]<262144.262144>)"
+                | "UID FETCH 7 (UID BODY.PEEK[2]<0.262144>)" => "NIL",
                 _ if command.starts_with("UID FETCH") => panic!("{command}"),
                 _ if command.starts_with("STATUS") => {
                     return "* STATUS \"INBOX\" (UIDVALIDITY 9)\r\nTAG OK done\r\n".to_owned();
@@ -1132,6 +1133,7 @@ mod tests {
             ("1.2", 0, &b"a\\b"[..]),
             ("", piece, b"a\\b"),
             ("1.2", 2 * piece, b""),
+            ("2", 0, b""),
         ] {
             assert_eq!(open.piece(&which(9), path, from).await.unwrap(), wanted);
         }
