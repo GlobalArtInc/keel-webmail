@@ -641,6 +641,7 @@ dependencies = [
  "html5ever",
  "hyper",
  "hyper-util",
+ "idna_adapter",
  "log",
  "mail-parser",
  "percent-encoding",

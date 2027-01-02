@@ -21,6 +21,7 @@ futures-util = { workspace = true }
 html5ever = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+idna_adapter = { workspace = true }
 log = { workspace = true }
 mail-parser = { workspace = true }
 percent-encoding = { workspace = true }

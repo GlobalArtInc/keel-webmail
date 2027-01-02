@@ -25,6 +25,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 html5ever = "0.40"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
+idna_adapter = "=1.1.0"
 keel-webmail = { path = "crates/webmail" }
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
 mail-parser = { version = "1.1.2", features = ["full_encoding"] }

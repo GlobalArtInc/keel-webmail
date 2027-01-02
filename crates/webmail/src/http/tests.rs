@@ -232,7 +232,8 @@ impl Mailbox for Opened {
             ("2", ..) => Ok(b"iVBORw0KGgo=".to_vec()),
             ("3", ..) => Ok(b"PHN2Zz4=".to_vec()),
             ("", 7 | 8, 0) => Ok(vec![b'a'; PIECE]),
-            ("", 7, _) => Ok(b"end".to_vec()),
+            ("", 4, from) if from < 3 * PIECE as u32 => Ok(vec![b'a'; PIECE]),
+            ("", 4 | 7, _) => Ok(b"end".to_vec()),
             _ => Err(Refusal::NoLetter),
         }
     }
@@ -418,10 +419,14 @@ impl Site {
         self.send(request.body(Body::empty()).unwrap()).await
     }
 
-    async fn listen(&self, jar: &str) -> Response {
-        let request = self.request("GET", "/api/events").header("cookie", jar);
+    async fn open(&self, path: &str, jar: &str) -> Response {
+        let request = self.request("GET", path).header("cookie", jar);
         let request = request.body(Body::empty()).unwrap();
         self.router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn listen(&self, jar: &str) -> Response {
+        self.open("/api/events", jar).await
     }
 
     async fn me(&self, jar: &str) -> Answer {
@@ -1164,21 +1169,23 @@ async fn only_the_text_of_a_letter_may_be_framed_and_it_runs_nothing() {
         .await;
     let page = String::from_utf8(plain.bytes).unwrap();
     assert!(page.contains("&lt;b&gt;Hi&lt;/b&gt; <a "), "{page}");
-    for (path, jar) in [
-        (format!("letter/body?{}", about(5)), jar.as_str()),
-        (format!("letter/body?{}", about(7)), ""),
-        (format!("letter?{}", about(7)), &jar),
-        (format!("letter/part?{}&part=3", about(7)), &jar),
-        (format!("letter/raw?{}", about(7)), &jar),
-        ("folders".to_owned(), &jar),
+    for (which, path, jar) in [
+        (
+            "a letter that is gone",
+            format!("letter/body?{}", about(5)),
+            jar.as_str(),
+        ),
+        ("no session", format!("letter/body?{}", about(7)), ""),
+        ("the contents", format!("letter?{}", about(7)), &jar),
+        ("a part", format!("letter/part?{}&part=3", about(7)), &jar),
+        ("the whole", format!("letter/raw?{}", about(7)), &jar),
+        ("the folders", "folders".to_owned(), &jar),
     ] {
         let answer = site.get(&format!("{own}/{path}"), jar).await;
         let policy = answer.headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
-        assert!(
-            policy.contains("frame-ancestors 'none'"),
-            "{path}: {policy}"
-        );
-        assert_eq!(answer.headers["x-frame-options"], "DENY", "{path}");
+        let is_closed = policy.contains("frame-ancestors 'none'");
+        assert!(is_closed, "{which}");
+        assert_eq!(answer.headers["x-frame-options"], "DENY", "{which}");
     }
 }
 
@@ -1227,9 +1234,8 @@ async fn a_whole_letter_is_sent_by_pieces_and_a_lost_end_is_seen() {
     assert!(name.starts_with("attachment; filename=\"letter-7.eml\";"));
     for is_over in [false, true] {
         let uid = if is_over { 7 } else { 8 };
-        let request = site.request("GET", &format!("{own}/letter/raw?{}", about(uid)));
-        let request = request.header("cookie", &jar).body(Body::empty()).unwrap();
-        let response = site.router.clone().oneshot(request).await.unwrap();
+        let path = format!("{own}/letter/raw?{}", about(uid));
+        let response = site.open(&path, &jar).await;
         assert_eq!(response.status(), 200);
         let mut pieces = response.into_body().into_data_stream();
         assert_eq!(pieces.next().await.unwrap().unwrap().len(), PIECE);
@@ -1239,6 +1245,43 @@ async fn a_whole_letter_is_sent_by_pieces_and_a_lost_end_is_seen() {
         assert!(pieces.next().await.unwrap().is_err());
         assert!(pieces.next().await.is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_keeps_its_connection_though_others_sign_out() {
+    let site = Site::own();
+    site.server.set("boris@example.org", &RIGHT);
+    let (jar, own) = site.enter().await;
+    let response = site
+        .open(&format!("{own}/letter/raw?{}", about(4)), &jar)
+        .await;
+    let mut pieces = response.into_body().into_data_stream();
+    assert!(pieces.next().await.unwrap().is_ok());
+    let before = site.server.asked.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        let other = site.sign_in("boris", &RIGHT, "").await.jar();
+        site.post("/api/sign-out", &other).await;
+        assert!(pieces.next().await.unwrap().is_ok());
+    }
+    assert!(pieces.next().await.is_none());
+    assert_eq!(site.server.asked.load(Ordering::SeqCst), before + 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_so_many_downloads_of_a_session_are_open_at_one_time() {
+    let site = Site::own();
+    let (jar, own) = site.enter().await;
+    let path = format!("{own}/letter/raw?{}", about(4));
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        let response = site.open(&path, &jar).await;
+        assert_eq!(response.status(), 200);
+        open.push(response);
+    }
+    let refused = site.get(&path, &jar).await;
+    assert_eq!(refused.code(), (429, "too_many_streams"));
+    open.pop();
+    assert_eq!(site.open(&path, &jar).await.status(), 200);
 }
 
 #[tokio::test(start_paused = true)]

@@ -9,6 +9,7 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use url::form_urlencoded;
 
+use super::fetching::is_picture;
 use super::reading::{Number, bounded, entered};
 use super::visitor::Kind;
 use super::wire::{Code, Contents, Failure};
@@ -93,7 +94,7 @@ async fn shown(
 
 fn pictures(which: &Which, parts: &[Part]) -> Pictures {
     let mut pictures = Pictures::new();
-    for part in parts {
+    for part in parts.iter().filter(|part| is_picture(&part.kind)) {
         if let Some(id) = &part.id {
             pictures.entry(id.clone()).or_insert_with(|| Picture {
                 path: part.path.clone(),
@@ -168,4 +169,39 @@ async fn text(
         }
     }
     Ok((bytes, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use mail_parser::Encoding;
+
+    use super::*;
+
+    #[test]
+    fn only_what_is_shown_as_a_picture_is_taken_from_the_attachments() {
+        let kinds = [
+            "image/png",
+            "application/pdf",
+            "image/svg+xml",
+            "image/heic",
+            "Image/JPEG",
+        ];
+        let parts = kinds.into_iter().enumerate().map(|(at, kind)| Part {
+            path: at.to_string(),
+            name: "a".to_owned(),
+            kind: kind.to_owned(),
+            size: 1,
+            encoding: Encoding::Base64,
+            id: Some(format!("{at}@example.org")),
+        });
+        let which = Which {
+            folder: FolderName::parse("INBOX").unwrap(),
+            uid_validity: 9,
+            uid: 7,
+        };
+        let taken = pictures(&which, &parts.collect::<Vec<_>>());
+        let mut taken: Vec<_> = taken.into_values().map(|picture| picture.path).collect();
+        taken.sort();
+        assert_eq!(taken, ["0", "4"]);
+    }
 }

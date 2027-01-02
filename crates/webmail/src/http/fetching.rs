@@ -14,6 +14,7 @@ use futures_util::stream::{once, unfold};
 use mail_parser::Encoding;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 
 use super::opening::{Asked, opened, piece};
@@ -23,11 +24,25 @@ use super::wire::{Code, Failure};
 use super::{Shared, refused};
 use crate::connections::Ticket;
 use crate::session::Session;
+use crate::shares::Shares;
 use crate::source::{FolderName, PIECE, Which};
 use crate::unpack::Unpacker;
 
 const PIECE_WITHIN: Duration = Duration::from_secs(30);
+const TURN_WITHIN: Duration = Duration::from_secs(20);
+const PER_SESSION: usize = 16;
+const PER_MAILBOX: usize = 48;
 const ANY_BYTES: &str = "application/octet-stream";
+const PICTURES: [&str; 8] = [
+    "image/png",
+    "image/x-png",
+    "image/jpeg",
+    "image/jpg",
+    "image/pjpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,7 +55,34 @@ pub(super) struct AskedPart {
     picture: bool,
 }
 
+pub(super) struct Downloads {
+    sessions: Shares,
+    mailboxes: Shares,
+}
+
+type Turn = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl Downloads {
+    pub(super) fn new() -> Self {
+        Self {
+            sessions: Shares::new(PER_SESSION),
+            mailboxes: Shares::new(PER_MAILBOX),
+        }
+    }
+
+    async fn take(&self, session: &Session) -> Result<Turn, Failure> {
+        let turn = async {
+            let one = self.sessions.take(session.name).await?;
+            let own = self.mailboxes.take(session.address.digest()).await?;
+            Some((one, own))
+        };
+        let turn = timeout(TURN_WITHIN, turn).await.ok().flatten();
+        turn.ok_or_else(|| Code::TooManyStreams.into())
+    }
+}
+
 struct Reading {
+    _turn: Turn,
     app: Shared,
     session: Session,
     ticket: Ticket,
@@ -57,6 +99,7 @@ impl Reading {
             return Ok(None);
         }
         if self.from > 0 {
+            self.ticket = self.app.connections.ticket();
             let name = self.session.name;
             let lasts = self.app.stored(move |sessions, _| sessions.lasts(&name));
             if !lasts.await? {
@@ -148,12 +191,14 @@ async fn one_part(
         uid_validity: asked.uid_validity,
         uid: asked.uid.get(),
     };
+    let turn = app.downloads.take(&session).await?;
     let outcome = opened(app, &session, ticket, &which).await;
     let (opened, _) = app.judged(&session.address, outcome).await?;
     let mut parts = opened.parts.into_iter();
     let part = parts.find(|part| part.path == asked.part);
     let part = part.ok_or(Code::NotFound)?;
     let mut reading = Reading {
+        _turn: turn,
         app: app.clone(),
         session,
         ticket,
@@ -181,7 +226,9 @@ async fn whole_letter(
     let which = asked.ok().and_then(|Query(asked)| asked.which());
     let which = which.ok_or(Code::BadRequest)?;
     let name = format!("letter-{}.eml", which.uid);
+    let turn = app.downloads.take(&session).await?;
     let mut reading = Reading {
+        _turn: turn,
         app: app.clone(),
         session,
         ticket,
@@ -193,6 +240,10 @@ async fn whole_letter(
     };
     let first = reading.next().await?.unwrap_or_default();
     Ok(reading.answer(first, ANY_BYTES, &name))
+}
+
+pub(super) fn is_picture(kind: &str) -> bool {
+    PICTURES.iter().any(|one| one.eq_ignore_ascii_case(kind))
 }
 
 fn picture(bytes: &[u8]) -> Option<&'static str> {

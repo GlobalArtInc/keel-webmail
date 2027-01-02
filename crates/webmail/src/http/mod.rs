@@ -35,6 +35,7 @@ use crate::secret::Secret;
 use crate::session::{Session, Sessions};
 use crate::source::Refusal;
 use crate::watches::Watches;
+use fetching::Downloads;
 pub(crate) use listen::listen;
 use visitor::{Visitor, admit};
 use wire::{Code, Failure, Me, SignIn};
@@ -54,6 +55,7 @@ pub(crate) struct App {
     guard: Arc<Guard>,
     watches: Arc<Watches>,
     turns: Turns,
+    downloads: Downloads,
 }
 
 impl App {
@@ -75,6 +77,7 @@ impl App {
             guard,
             watches,
             turns: Turns::new(),
+            downloads: Downloads::new(),
         }
     }
 

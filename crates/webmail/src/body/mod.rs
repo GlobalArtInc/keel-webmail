@@ -195,7 +195,8 @@ mod tests {
     }
 
     async fn opened(written: Written) -> Body {
-        let body = shown(&Turns::new(), mailbox("anna"), written, Pictures::new());
+        let turns = Turns::new();
+        let body = shown(&turns, mailbox("anna"), written, Pictures::new());
         body.await.unwrap()
     }
 
