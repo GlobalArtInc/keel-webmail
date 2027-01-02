@@ -1,7 +1,7 @@
 import { expect, Page, TestInfo } from '@playwright/test';
 import { join } from 'node:path';
 import { ADDRESS } from './data';
-import { enter, openLetter, test } from './fixtures';
+import { address, attach, enter, field, letterText, openLetter, test, write } from './fixtures';
 
 const GLAZE = 'Glaze samples for the hotel order';
 
@@ -76,6 +76,56 @@ for (const scheme of ['dark', 'light'] as const) {
       const file = await page.getByTestId('attachment').boundingBox();
       expect(file!.x + file!.width).toBeLessThanOrEqual(view!.x + view!.width);
       await picture(page, info, `letter-notes-${scheme}`);
+    });
+
+    test('the window of a letter, empty, filled and refused', async ({ page, mail }, info) => {
+      mail.dictionary = 'built';
+      mail.holdLaterPieces();
+      await enter(page, mail);
+      await openLetter(page, GLAZE);
+      await write(page);
+      await picture(page, info, `compose-empty-${scheme}`);
+
+      await address(page, 'to', 'Daniel Okafor <daniel@okafor.example.net>');
+      await address(page, 'cc', 'Priya Raman <priya@example.net>');
+      await field(page, 'subject').fill('Hotel order: glaze no. 2 is approved');
+      await letterText(page).fill(
+        'Hi Daniel,\n\nYes to no. 2, and yes to 120 plates by March 6.\nPlease leave no. 3 out.',
+      );
+      await attach(
+        page,
+        {
+          name: 'Order 118 with stamp.pdf',
+          mimeType: 'application/pdf',
+          buffer: Buffer.alloc(320_000),
+        },
+        {
+          name: 'Hotel tables, from the window side.jpg',
+          mimeType: 'image/jpeg',
+          buffer: Buffer.alloc(900_000),
+        },
+      );
+      await expect(page.getByTestId('compose-uploading')).toBeVisible();
+      await expect.poll(() => mail.pieces).toEqual([0, 0, 524_288]);
+      expect(await smallest(page)).toBeGreaterThanOrEqual(14);
+      await picture(page, info, `compose-uploading-${scheme}`);
+
+      await address(page, 'to', 'daniel at okafor');
+      await expect(page.getByTestId('compose-to').locator('phx-chip')).toHaveCount(2);
+      await picture(page, info, `compose-recipient-error-${scheme}`);
+    });
+
+    test('a letter of unknown outcome', async ({ page, mail }, info) => {
+      mail.dictionary = 'built';
+      mail.sendAnswers.push('unknown');
+      await enter(page, mail);
+      await openLetter(page, GLAZE);
+      await page.getByTestId('reply').click();
+      await expect(letterText(page)).toHaveValue(/test tiles/);
+      await page.getByTestId('compose-send').click();
+      await expect(page.getByTestId('compose-unknown')).toBeVisible();
+      expect(await smallest(page)).toBeGreaterThanOrEqual(14);
+      await picture(page, info, `compose-unknown-${scheme}`);
     });
   });
 }

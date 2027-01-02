@@ -69,9 +69,44 @@ export async function chooseFolder(page: Page, name: string): Promise<void> {
   await folder(page, name).getByRole('button').click();
 }
 
+export async function write(page: Page): Promise<void> {
+  if (isNarrow(page)) {
+    await page.locator('phx-topbar button').first().click();
+  }
+  await page.getByTestId('compose').click();
+  await expect(composeWindow(page)).toBeVisible();
+}
+
+export function composeWindow(page: Page): Locator {
+  return page.getByTestId('compose-window');
+}
+
+export function field(page: Page, name: 'to' | 'cc' | 'bcc' | 'subject'): Locator {
+  return page.getByTestId(`compose-${name}`).locator('input');
+}
+
+export function letterText(page: Page): Locator {
+  return page.getByTestId('compose-text').locator('textarea');
+}
+
+export async function address(page: Page, name: 'to' | 'cc', label: string): Promise<void> {
+  await field(page, name).fill(label);
+  await field(page, name).press('Enter');
+}
+
+export async function attach(page: Page, ...files: Attached[]): Promise<void> {
+  await page.getByTestId('compose-files').locator('input[type="file"]').setInputFiles(files);
+}
+
 export async function openLetter(page: Page, subject: string): Promise<void> {
   await row(page, subject).locator('.hit').click();
   await expect(page.getByTestId('letter')).toBeVisible();
+}
+
+export interface Attached {
+  name: string;
+  mimeType: string;
+  buffer: Buffer;
 }
 
 export type Doing = 'archive' | 'delete' | 'spam' | 'mark-unread';
