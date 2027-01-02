@@ -1139,7 +1139,7 @@ async fn an_open_letter_is_answered_as_the_contract_says() {
 
 #[tokio::test(start_paused = true)]
 async fn only_the_text_of_a_letter_may_be_framed_and_it_runs_nothing() {
-    let site = Site::panel();
+    let site = Site::own();
     let (jar, own) = site.enter().await;
     let answer = site
         .get(&format!("{own}/letter/body?{}", about(7)), &jar)

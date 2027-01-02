@@ -295,7 +295,7 @@ letter_of() {
     printf 'Date: Fri, 01 Jan 2027 10:00:00 +0000\r\nSubject: %s\r\nMIME-Version: 1.0\r\n' "$1"
     sed 's/$/\r/'
   } >"$WORK/$1.eml"
-  doveadm save -u "$READER" -m Bodies "$WORK/$1.eml"
+  doveadm save -u "$READER" -m Bodies <"$WORK/$1.eml"
 }
 
 about_letter() {
@@ -383,7 +383,7 @@ same "the letter names everyone" \
   "$(field plain '"\(.subject)|\(.from.address)|\(.to[0].address)|\(.cc[0].address)|\(.sent)|\(.attachments | length)|\(.isReduced)"')" \
   "plain|boris@example.org|$READER|clara@example.org|2027-01-01T10:00:00Z|0|false"
 same "a letter of HTML alone opens" "$(open_letter html)" "200 200"
-same "its look is kept" "$(grep -c '<p style="color:red;">Only <b>HTML</b></p>' "$WORK/html.text.body")" 1
+same "its look is kept" "$(grep -c '<p style="color:red">Only <b>HTML</b></p>' "$WORK/html.text.body")" 1
 same "a letter with attachments opens" "$(open_letter attached)" "200 200"
 about=$(about_letter attached)
 same "the rich text is shown and not the plain one" \

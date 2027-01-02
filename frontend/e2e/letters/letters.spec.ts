@@ -7,7 +7,8 @@ interface Fixtures {
 }
 
 const test = base.extend<Fixtures>({
-  answered: async ({}, use) => {
+  answered: async ({ page }, use) => {
+    page.setDefaultTimeout(10_000);
     const directory = process.env['LETTERS'];
     if (!directory) {
       throw new Error('LETTERS names no directory with the answers of the stand');

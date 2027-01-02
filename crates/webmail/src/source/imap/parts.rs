@@ -164,7 +164,8 @@ fn named(line: &[u8], params: &BodyParams<'_>, key: &str) -> Option<String> {
         }
         for byte in value.iter().filter(|byte| !byte.is_ascii_control()) {
             match byte {
-                b'"' | b'\\' if !is_coded => field.extend_from_slice(&[b'\\', *byte]),
+                b'"' if !is_coded => field.push(b'_'),
+                b'\\' if !is_coded => field.extend_from_slice(b"\\\\"),
                 b'"' | b'\\' | b';' | b' ' => {}
                 _ => field.push(*byte),
             }

@@ -75,6 +75,26 @@ export interface Changes {
   uidValidity: number;
   vanished: number[];
 }
+export interface Attachment {
+  name: string;
+  part: string;
+  size: number;
+  type: string;
+}
+export interface Contents {
+  attachments: Attachment[];
+  cc: Person[];
+  from?: Person | null;
+  hasMorePeople: boolean;
+  hasRemotePictures: boolean;
+  isReduced: boolean;
+  replyTo: Person[];
+  sent?: string | null;
+  size: number;
+  subject: string;
+  to: Person[];
+  uid: number;
+}
 export interface Failure {
   code: Code;
   retryAfter?: number | null;
