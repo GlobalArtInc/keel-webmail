@@ -332,10 +332,11 @@ same number until the outcome is known. A letter is never sent twice for one num
 | `sent_without_copy` | It took the letter, and there is no copy: no folder, no room, or no answer in a minute. |
 | `unknown` | The connection or the program broke off after the end of the letter and before the answer. |
 
-`recipients_refused`, `letter_refused`, `letter_too_large`, `try_later`, `upload_gone` and
-`mail_unavailable` mean that the letter did not go. Such a failure is not remembered, so the letter may be
-corrected and sent with the same number. Any other failure says nothing about it: after `signed_out`, for
-example, sign in again and repeat the request. `unknown` stays `unknown`:
+`recipients_refused`, `letter_refused`, `letter_too_large`, `upload_gone` and `mail_unavailable` mean that
+the letter did not go, and so does `try_later`, unless an earlier request with the same number is still
+without an outcome, see the limits below. Such a failure is not remembered, so the letter may be corrected
+and sent with the same number. Any other failure says nothing about it: after `signed_out`, for example,
+sign in again and repeat the request. `unknown` stays `unknown`:
 the client never sends such a letter again by itself, and a person who decides to do so needs a new
 number. A request that is broken off does not stop the letter.
 
