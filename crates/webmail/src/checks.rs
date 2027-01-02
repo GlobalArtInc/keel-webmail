@@ -46,6 +46,10 @@ impl Checks {
         }
     }
 
+    pub(crate) fn connections(&self) -> Arc<Connections> {
+        self.connections.clone()
+    }
+
     pub(crate) async fn check(&self, session: &Session, ticket: Ticket) -> Outcome {
         let asked = Instant::now();
         let last = self.last(session, asked);

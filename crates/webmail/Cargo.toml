@@ -18,7 +18,6 @@ axum = { workspace = true }
 base64 = { workspace = true }
 encodify = { workspace = true }
 futures-util = { workspace = true }
-html5ever = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 idna_adapter = { workspace = true }
@@ -26,6 +25,7 @@ log = { workspace = true }
 mail-parser = { workspace = true }
 percent-encoding = { workspace = true }
 ring = { workspace = true }
+rustix = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,6 +38,10 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(fuzzing)'.dependencies]
+html5ever = { workspace = true }
+
 [dev-dependencies]
+html5ever = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }

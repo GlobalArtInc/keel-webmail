@@ -1,14 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ammonia::{Builder, UrlRelative};
 use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
 
 use super::links::{REAL, target, with_real_addresses};
-use super::{limits, style};
+use super::style;
 
 const TAGS: [&str; 66] = [
     "a",
@@ -109,6 +109,8 @@ pub(super) struct Cleaned {
     pub(super) pictures: BTreeSet<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Picture {
     pub(crate) path: String,
     pub(crate) address: String,
@@ -142,38 +144,33 @@ impl Seen {
 
     fn placed(&self, address: &str) -> Option<String> {
         let picture = self.own(address)?;
-        self.used.lock().ok()?.insert(picture.path.clone());
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.insert(picture.path.clone());
         Some(picture.address.clone())
     }
 }
 
-pub(super) fn cleaned(html: &str, pictures: Pictures, until: Instant) -> Option<Cleaned> {
+pub(super) fn cleaned(html: &str, pictures: Pictures) -> Cleaned {
     let seen = Arc::new(Seen {
         pictures,
         ..Seen::default()
     });
     let own = seen.clone();
-    let first = passed(&rules(move |address| own.named(address)), html, until)?;
-    let noted = with_real_addresses(&first, until)?;
+    let first = rules(move |address| own.named(address))
+        .clean(html)
+        .to_string();
+    let noted = with_real_addresses(&first);
+    drop(first);
     let own = seen.clone();
     let mut last = rules(move |address| own.placed(address));
     last.allowed_classes(HashMap::from([("span", HashSet::from([REAL]))]));
-    let html = passed(&last, &noted, until)?;
-    let pictures = seen.used.lock().ok()?.clone();
-    Some(Cleaned {
+    let html = last.clean(&noted).to_string();
+    let used = seen.used.lock().unwrap_or_else(PoisonError::into_inner);
+    Cleaned {
         html,
         has_remote_pictures: seen.is_remote.load(Ordering::Relaxed),
-        pictures,
-    })
-}
-
-fn passed(rules: &Builder<'_>, html: &str, until: Instant) -> Option<String> {
-    if !limits::fits(html, until) {
-        return None;
+        pictures: used.clone(),
     }
-    let rest = html.as_bytes();
-    let cleaned = rules.clean_from_reader(limits::Timed { rest, until });
-    cleaned.ok().map(|cleaned| cleaned.to_string())
 }
 
 fn rules(picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Builder<'static> {
@@ -323,7 +320,7 @@ pub(crate) mod checking {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -335,8 +332,7 @@ mod tests {
             address: PICTURE.to_owned(),
         };
         let pictures = HashMap::from([("logo@example.org".to_owned(), picture)]);
-        let until = Instant::now() + Duration::from_secs(60);
-        let cleaned = cleaned(html, pictures, until).unwrap();
+        let cleaned = cleaned(html, pictures);
         checking::assert_is_harmless(&cleaned.html, PICTURE);
         cleaned
     }
@@ -475,22 +471,6 @@ mod tests {
         let forged = whole("<span class=\"real\">bank.example</span>");
         assert!(!forged.html.contains("real"));
     }
-
-    #[test]
-    fn a_letter_over_the_limits_is_not_cleaned() {
-        let fonts: String = (0..150).map(|at| format!("<font size={at}>")).collect();
-        let paragraphs = "<p>x</p>".repeat(9000);
-        for sent in [
-            "<div>".repeat(300),
-            format!("<p><marquee>{fonts}{paragraphs}"),
-        ] {
-            let until = Instant::now() + Duration::from_secs(60);
-            assert!(cleaned(&sent, Pictures::new(), until).is_none());
-        }
-        let late = cleaned("<p>a</p>", Pictures::new(), Instant::now());
-        assert!(late.is_none());
-    }
-
     #[test]
     fn a_link_with_a_long_address_and_a_long_text_does_not_take_long() {
         let (address, text) = ("%00".repeat(170_000), "a@b.cc ".repeat(70_000));

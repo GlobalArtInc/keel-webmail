@@ -61,7 +61,7 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(
         base: BasePath,
-        connections: Arc<Connections>,
+        turns: Turns,
         checks: Arc<Checks>,
         sessions: Arc<Sessions>,
         browsers: Arc<Browsers>,
@@ -70,13 +70,13 @@ impl App {
     ) -> Self {
         Self {
             base,
-            connections,
+            turns,
+            connections: checks.connections(),
             checks,
             sessions,
             browsers,
             guard,
             watches,
-            turns: Turns::new(),
             downloads: Downloads::new(),
         }
     }

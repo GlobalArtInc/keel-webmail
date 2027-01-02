@@ -736,6 +736,7 @@ dependencies = [
  "mail-parser",
  "percent-encoding",
  "ring",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

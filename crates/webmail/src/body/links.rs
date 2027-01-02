@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -31,15 +29,12 @@ struct Link {
     from: Place,
 }
 
-pub(super) fn with_real_addresses(html: &str, until: Instant) -> Option<String> {
+pub(super) fn with_real_addresses(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + html.len() / 16);
     let mut visible = Visible::default();
     let mut links: Vec<Link> = Vec::new();
     let mut rest = html;
     while let Some(at) = rest.find('<') {
-        if Instant::now() >= until {
-            return None;
-        }
         let (text, from_tag) = rest.split_at(at);
         let (tag, after) = from_tag.split_at(tag_end(from_tag));
         out.push_str(text);
@@ -74,7 +69,7 @@ pub(super) fn with_real_addresses(html: &str, until: Instant) -> Option<String> 
         rest = after;
     }
     out.push_str(rest);
-    Some(out)
+    out
 }
 
 pub(super) fn note(shown: &str, url: &Url) -> Option<String> {
@@ -273,8 +268,6 @@ fn is_same(shown: &str, real: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn told(text: &str, address: &str) -> Option<String> {
@@ -282,7 +275,7 @@ mod tests {
     }
 
     fn read(html: &str) -> String {
-        with_real_addresses(html, Instant::now() + Duration::from_secs(60)).unwrap()
+        with_real_addresses(html)
     }
 
     fn all_told(html: &str) -> Vec<String> {
@@ -443,7 +436,6 @@ mod tests {
         assert_eq!(noted, wanted);
         let plain = "<a href=\"https://evil.example/\">more</a> <a>bank.example</a> <b";
         assert_eq!(read(plain), plain);
-        assert!(with_real_addresses(html, Instant::now()).is_none());
     }
 
     #[test]

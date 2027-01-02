@@ -14,6 +14,7 @@ use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
 use super::*;
+use crate::body::Cleaner;
 use crate::config::Limits;
 use crate::secret::testing::{NEW, RIGHT, WRONG};
 use crate::session::Clock;
@@ -344,7 +345,7 @@ impl Site {
         let watches = Watches::new(connections.clone(), sessions.clone(), checks.clone(), 256);
         let app = App::new(
             BasePath::try_from(base.to_owned()).unwrap(),
-            connections,
+            Turns::new(Cleaner::inside()),
             checks,
             sessions,
             Arc::new(Browsers::open(home.path().join("d"), clock).unwrap()),
