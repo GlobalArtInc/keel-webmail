@@ -66,14 +66,16 @@ impl Journal {
     }
 
     pub(crate) fn sweep(&self) -> io::Result<usize> {
-        self.store.sweep((self.clock)())
+        self.store.sweep_late((self.clock)(), KNOWN_FOR)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
 
@@ -100,6 +102,27 @@ mod tests {
         assert_eq!(open().find(&name).unwrap(), None);
         std::fs::write(home.path().join(name.to_string()), b"{").unwrap();
         assert_eq!(open().find(&name).unwrap(), Some(Stage::Handed));
+    }
+
+    #[test]
+    fn a_damaged_record_is_kept_as_long_as_a_whole_one() {
+        let home = tempfile::tempdir().unwrap();
+        let name = Digest::of(b"1");
+        let path = home.path().join(name.to_string());
+        for (age, kept) in [
+            (0, Some(Stage::Handed)),
+            (KNOWN_FOR - 1, Some(Stage::Handed)),
+            (KNOWN_FOR, None),
+        ] {
+            std::fs::write(&path, b"{").unwrap();
+            let written = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(written).unwrap();
+            let clock: Clock = Arc::new(move || 1_800_000_000 + age);
+            let journal = Journal::open(home.path().to_owned(), clock).unwrap();
+            assert_eq!(journal.sweep().unwrap(), usize::from(kept.is_none()));
+            assert_eq!(journal.find(&name).unwrap(), kept);
+        }
     }
 
     #[test]

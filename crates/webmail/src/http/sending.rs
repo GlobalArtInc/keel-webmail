@@ -47,6 +47,8 @@ pub(super) async fn send(
 
 async fn accepted(app: &Shared, number: Number, headers: &HeaderMap, request: Request) -> Outcome {
     let (session, ticket) = entered(app, number, headers).await?;
+    let reading = app.outbox.place_to_read(session.name).await;
+    let reading = reading.ok_or(Code::TryLater)?;
     let draft = match Json::<Send>::from_request(request, app).await {
         Ok(Json(send)) => send.draft()?,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -61,7 +63,10 @@ async fn accepted(app: &Shared, number: Number, headers: &HeaderMap, request: Re
     let entered = app.outbox.enter(name, session.address.digest()).await?;
     let awaited = match entered {
         Entered::Over(outcome) => return outcome,
-        Entered::Running(awaited) => awaited,
+        Entered::Running(awaited) => {
+            drop(draft);
+            awaited
+        }
         Entered::Begun(turn, awaited) => {
             let order = Sending {
                 app: app.clone(),
@@ -76,6 +81,7 @@ async fn accepted(app: &Shared, number: Number, headers: &HeaderMap, request: Re
             awaited
         }
     };
+    drop(reading);
     app.outbox.outcome(name, awaited).await
 }
 
