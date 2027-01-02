@@ -9,6 +9,7 @@ import {
   isNarrow,
   letterText,
   openLetter,
+  rows,
   test,
   write,
 } from './fixtures';
@@ -23,6 +24,13 @@ const question = (page: Page) => page.getByRole('alertdialog');
 const answer = (page: Page, key: string) =>
   question(page).getByRole('button', { name: key, exact: true });
 const told = (page: Page, key: string) => page.getByText(key, { exact: true });
+const oneFile = { name: 'one.txt', mimeType: 'text/plain', buffer: Buffer.from('one') };
+
+const sentTo = (mail: FakeMail) =>
+  mail.requests.filter((each) => each.path.endsWith('/send')).map((each) => each.path);
+
+const caretOf = (page: Page) =>
+  letterText(page).evaluate((area: HTMLTextAreaElement) => area.selectionStart);
 
 async function paste(target: Locator, text: string): Promise<void> {
   await target.evaluate((element, pasted) => {
@@ -41,8 +49,8 @@ async function started(page: Page, mail: FakeMail): Promise<void> {
   await letterText(page).fill('Yes to 120 plates.');
 }
 
-async function signInAgain(page: Page): Promise<void> {
-  await page.getByTestId('login').locator('input').fill(ADDRESS);
+async function signInAgain(page: Page, login = ADDRESS): Promise<void> {
+  await page.getByTestId('login').locator('input').fill(login);
   await page.getByTestId('password').locator('input').fill(PASSWORD);
   await page.getByTestId('submit').click();
   await expect(page.getByTestId('letter-row').first()).toBeVisible();
@@ -139,9 +147,7 @@ test('answers all without oneself, with the quote below the cursor', async ({ pa
     '\n\nwebmail.compose.quote_reply\n> Hi Anna,\n>\n> the tiles are ready.',
   );
   await expect(letterText(page)).toBeFocused();
-  await expect
-    .poll(() => letterText(page).evaluate((area: HTMLTextAreaElement) => area.selectionStart))
-    .toBe(0);
+  await expect.poll(() => caretOf(page)).toBe(0);
   await expect(chips(page, 'to')).toHaveText([
     'Daniel Okafor <daniel@okafor.example.net>',
     'Priya Raman <priya@example.net>',
@@ -333,6 +339,8 @@ test('shows a refusal, keeps the fields open and the number', async ({ page, mai
 
 test('keeps the letter over the end of a session and repeats it after', async ({ page, mail }) => {
   await started(page, mail);
+  await attach(page, oneFile);
+  await expect(sendButton(page)).toBeEnabled();
   mail.signedIn = false;
   await sendButton(page).click();
   await expect(page.getByTestId('session-ended')).toBeVisible();
@@ -340,21 +348,97 @@ test('keeps the letter over the end of a session and repeats it after', async ({
 
   await signInAgain(page);
   await expect(told(page, 'webmail.compose.sent')).toBeVisible();
-  const [first, second] = mail.sends();
+  const [first, second, third] = mail.sends();
   expect(second).toEqual(first);
+  expect(third).toEqual({ ...first, uploads: ['upload-2'] });
+  expect(sentTo(mail)).toEqual(['/api/m/184467/send', '/api/m/184468/send', '/api/m/184468/send']);
 });
 
 test('gives the letter back to the same mailbox and to no other', async ({ page, mail }) => {
   await started(page, mail);
+  await attach(page, oneFile);
+  await expect(sendButton(page)).toBeEnabled();
   await endSession(page, mail);
   await signInAgain(page);
   await expect(field(page, 'subject')).toHaveValue('Plates');
   await expect(letterText(page)).toHaveValue('Yes to 120 plates.');
+  await expect.poll(() => [...mail.uploads.keys()]).toEqual(['upload-2']);
+  await expect(sendButton(page)).toBeEnabled();
 
   await endSession(page, mail);
-  mail.number = '200001';
-  await signInAgain(page);
+  mail.address = 'ben@example.org';
+  await signInAgain(page, mail.address);
   await expect(composeWindow(page)).toHaveCount(0);
+});
+
+test('keeps the letter and loads its file again after a sign-in elsewhere', async ({
+  page,
+  mail,
+}) => {
+  await started(page, mail);
+  mail.number = '200';
+  await attach(page, oneFile);
+  await expect.poll(() => [...mail.uploads.keys()]).toEqual(['upload-1']);
+  await expect(field(page, 'subject')).toHaveValue('Plates');
+  await expect(letterText(page)).toHaveValue('Yes to 120 plates.');
+  await sendButton(page).click();
+  await expect(composeWindow(page)).toHaveCount(0);
+  expect(mail.sends()[0].uploads).toEqual(['upload-1']);
+  expect(sentTo(mail)).toEqual(['/api/m/200/send']);
+});
+
+test('sends the same letter again when its mailbox got a new number', async ({ page, mail }) => {
+  await started(page, mail);
+  mail.number = '200';
+  await sendButton(page).click();
+  await expect(told(page, 'webmail.compose.sent')).toBeVisible();
+  const [first, second] = mail.sends();
+  expect(second).toEqual(first);
+  expect(sentTo(mail)).toEqual(['/api/m/184467/send', '/api/m/200/send']);
+});
+
+test('asks again after too_slow, until a refusal that says the letter did not go', async ({
+  page,
+  mail,
+}) => {
+  mail.sendAnswers.push({ code: 'too_slow' }, { code: 'try_later' }, { code: 'no_room' });
+  await started(page, mail);
+  await sendButton(page).click();
+  await expect.poll(() => mail.sends().length).toBe(2);
+  await expect(letterText(page)).toBeDisabled();
+  await elapseUntil(page, page.getByTestId('compose-problem'));
+  await expect(page.getByTestId('compose-problem')).toContainText(
+    'webmail.compose.error.letter_no_room',
+  );
+  await expect(letterText(page)).toBeEnabled();
+  const [first, ...rest] = mail.sends();
+  expect(rest).toEqual([first, first]);
+});
+
+test('holds an address that is typed and not yet a chip', async ({ page, mail }) => {
+  const isAskedToStay = () =>
+    page.evaluate(() => {
+      const leaving = new Event('beforeunload', { cancelable: true });
+      dispatchEvent(leaving);
+      return leaving.defaultPrevented;
+    });
+  await enter(page, mail);
+  await write(page);
+  await field(page, 'to').fill('ben@');
+  await expect.poll(isAskedToStay).toBe(true);
+  await field(page, 'to').fill('');
+  await expect.poll(isAskedToStay).toBe(false);
+});
+
+test('forgets the covering letter of the history after a reload', async ({ page, mail }) => {
+  test.skip(!isNarrow(page), 'only a narrow window is covered by the letter');
+  const isMarked = () => page.evaluate(() => history.state?.compose === true);
+  await enter(page, mail);
+  await write(page);
+  await expect.poll(isMarked).toBe(true);
+  await page.reload();
+  await expect(rows(page).first()).toBeVisible();
+  await expect.poll(isMarked).toBe(false);
 });
 
 test('asks before a letter is lost, and closes an empty one at once', async ({ page, mail }) => {
@@ -395,10 +479,13 @@ test('closes by the back button of a phone, with the same question', async ({ pa
 test('floats over the mail, folds and keeps one letter', async ({ page, mail }) => {
   test.skip(isNarrow(page), 'a narrow window is covered by the letter');
   await started(page, mail);
+  await letterText(page).evaluate((area: HTMLTextAreaElement) => area.setSelectionRange(5, 5));
   await page.getByTestId('compose-fold').click();
   await expect(letterText(page)).toBeHidden();
   await openLetter(page, GLAZE);
   await page.getByTestId('reply').click();
+  await expect(letterText(page)).toBeFocused();
+  await expect.poll(() => caretOf(page)).toBe(5);
   await expect(letterText(page)).toHaveValue('Yes to 120 plates.');
   await expect(field(page, 'subject')).toHaveValue('Plates');
 });

@@ -90,7 +90,7 @@ describe('the upload of files', () => {
       'try_later',
       'too_many_streams',
       'internal',
-      'network',
+      'too_slow',
       'network',
     );
     const { uploads, pauses } = queue(server);

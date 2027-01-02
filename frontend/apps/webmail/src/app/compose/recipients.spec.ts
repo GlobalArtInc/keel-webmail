@@ -33,6 +33,16 @@ describe('a list of recipients', () => {
     expect(splitList('"an open quote\nb@example.org')).toEqual(['"an open quote', 'b@example.org']);
   });
 
+  it('keeps a lone quote or bracket from joining what follows', () => {
+    expect(splitList('6" tile <a@example.org>, "Office, Front" <o@example.org>')).toEqual([
+      '6" tile <a@example.org>',
+      '"Office, Front" <o@example.org>',
+    ]);
+    for (const stray of ['6" tile <a@example.org>', '"Ann <a@example.org>', 'Ann <a@example.org']) {
+      expect(tidied([stray, 'b@example.org'])).toEqual([stray, 'b@example.org']);
+    }
+  });
+
   it('reads a name with an address or an address, and nothing else', () => {
     expect(recipientOf('"Say \\"hi\\"" <a@example.org>')).toEqual({
       name: 'Say "hi"',

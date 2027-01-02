@@ -94,7 +94,11 @@ export class MailboxStore {
   }
 
   async start(): Promise<void> {
-    const place = (history.state as PlaceState | null)?.mail;
+    const state = history.state as PlaceState | null;
+    if (state?.compose) {
+      history.replaceState({ mail: state.mail }, '');
+    }
+    const place = state?.mail;
     this.stream.start();
     await this.foldersSync.request();
     if (this.chosen) {

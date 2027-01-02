@@ -171,6 +171,11 @@ export class ComposeComponent {
       const isNarrow = this.narrow();
       untracked(() => (isNarrow ? this.cover() : this.uncover()));
     });
+    effect(() => {
+      const fields = [this.toField(), this.ccField(), this.bccField()];
+      const isTyped = fields.some((field) => field !== undefined && field.draft().trim() !== '');
+      untracked(() => this.compose.isAddressTyped.set(isTyped));
+    });
     afterRenderEffect(() => {
       this.compose.focusRequests();
       untracked(() => setTimeout(() => this.focusInside()));
@@ -183,6 +188,7 @@ export class ComposeComponent {
     inject(DestroyRef).onDestroy(() => {
       removeEventListener('popstate', back);
       this.uncover();
+      this.compose.isAddressTyped.set(false);
       if (!this.compose.isOpen()) {
         const opener = this.compose.opener;
         setTimeout(() => focusBack(opener));
@@ -250,13 +256,12 @@ export class ComposeComponent {
       this.toField()?.focus();
     } else {
       this.textField()?.focus();
-      this.caretToStart();
     }
   }
 
   private caretToStart(): void {
     const area = this.host.nativeElement.querySelector('textarea');
-    if (!area || this.isFolded()) {
+    if (!area) {
       return;
     }
     area.value = this.compose.letter()?.text ?? '';

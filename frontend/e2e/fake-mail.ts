@@ -42,6 +42,7 @@ const STATUS: Partial<Record<Code, number>> = {
   no_trash: 409,
   folder_changed: 409,
   too_many_streams: 429,
+  too_slow: 503,
   no_sending: 409,
   recipients_refused: 422,
   letter_refused: 422,
@@ -87,6 +88,7 @@ export interface Box {
 
 export class FakeMail {
   signedIn = false;
+  address = ADDRESS;
   pageSize = 50;
   number = BOX;
   reloadOnce = false;
@@ -333,16 +335,18 @@ export class FakeMail {
     const form = body as SignIn;
     if (this.refuseSignIn) {
       this.refuse(response, this.refuseSignIn);
-    } else if (form.login !== ADDRESS || form.password !== PASSWORD) {
+    } else if (form.login !== this.address || form.password !== PASSWORD) {
       this.refuse(response, { code: 'sign_in_failed' });
     } else {
       this.signedIn = true;
+      this.number = String(Number(this.number) + 1);
+      this.uploads.clear();
       this.me(response);
     }
   }
 
   private me(response: ServerResponse): void {
-    this.send(response, 'Me', { address: ADDRESS, box: this.number, canSend: this.canSend });
+    this.send(response, 'Me', { address: this.address, box: this.number, canSend: this.canSend });
   }
 
   private quote(response: ServerResponse, query: URLSearchParams): void {
@@ -355,7 +359,8 @@ export class FakeMail {
 
   private letter(response: ServerResponse, body: unknown): void {
     this.check('Send', body);
-    const answer = this.sendAnswers.shift() ?? 'sent';
+    const isLost = (body as Send).uploads.some((name) => !this.uploads.has(name));
+    const answer = this.sendAnswers.shift() ?? (isLost ? { code: 'upload_gone' } : 'sent');
     if (answer === 'cut') {
       this.cut(response);
     } else if (typeof answer === 'string') {

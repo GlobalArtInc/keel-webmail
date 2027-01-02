@@ -156,7 +156,6 @@ export class LetterViewComponent {
     }
     this.compose.answer(answering, {
       contents,
-      quoteAddress: view.addresses.quote,
       folder: listing.folder,
       uidValidity: listing.uidValidity,
       received: view.letter.received,

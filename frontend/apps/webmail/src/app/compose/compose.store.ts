@@ -47,14 +47,12 @@ export interface Composing {
 
 export interface Original {
   contents: Contents;
-  quoteAddress: string;
   folder: string;
   uidValidity: number;
   received: string | null | undefined;
 }
 
 interface QuoteSource {
-  address: string;
   quoted: (text: string) => string;
 }
 
@@ -73,6 +71,7 @@ const REFUSALS: Partial<Record<ErrorCode, WordKey>> = {
   letter_refused: 'webmail.compose.error.letter_refused',
   letter_too_large: 'webmail.compose.error.letter_too_large',
   try_later: 'webmail.compose.error.try_later',
+  no_room: 'webmail.compose.error.letter_no_room',
   no_sending: 'webmail.compose.error.no_sending',
   original_gone: 'webmail.compose.error.original_gone',
   mail_unavailable: 'webmail.compose.error.unavailable',
@@ -84,6 +83,7 @@ const CLOSING: ReadonlySet<ErrorCode> = new Set([
   'letter_too_large',
   'upload_gone',
   'original_gone',
+  'no_room',
   'mail_unavailable',
 ]);
 
@@ -129,6 +129,7 @@ export class ComposeStore {
   readonly letter = this.composing.asReadonly();
   readonly isOpen = computed(() => this.composing() !== null);
   readonly isMinimised = signal(false);
+  readonly isAddressTyped = signal(false);
   readonly focusRequests = signal(0);
   readonly caretRequests = signal(0);
   readonly uploads = computed(() => this.held()?.uploads.items() ?? []);
@@ -154,6 +155,7 @@ export class ComposeStore {
     const held = [letter.to, letter.cc, letter.bcc, letter.parts, this.uploads()];
     return (
       letter.phase !== 'editing' ||
+      this.isAddressTyped() ||
       held.some((list) => list.length > 0) ||
       letter.subject.trim() !== '' ||
       letter.text.trim() !== ''
@@ -211,12 +213,15 @@ export class ComposeStore {
   async quote(): Promise<void> {
     const held = this.held();
     const source = held?.source;
-    if (!held || !source) {
+    const answers = this.composing()?.answers;
+    if (!held || !source || !answers) {
       return;
     }
+    const { folder, uidValidity, uid } = answers;
     this.patch({ quote: 'loading' });
     try {
-      const { text, isCut } = await this.api.quote(source.address);
+      const { quote } = this.api.addresses(held.box, folder, uidValidity, uid);
+      const { text, isCut } = await this.api.quote(quote);
       const letter = this.composing();
       if (held !== this.held() || !letter) {
         return;
@@ -387,7 +392,7 @@ export class ComposeStore {
     const held: Held = {
       box: me.box,
       address: me.address,
-      uploads: new Uploads<File>(this.transportOf(me.box)),
+      uploads: new Uploads<File>(this.transportOf(() => held.box)),
       number: null,
       pending: null,
       isAwaitingSignIn: false,
@@ -406,11 +411,17 @@ export class ComposeStore {
     if (!held) {
       return;
     }
-    if (held.box !== me.box || held.address !== me.address) {
+    if (held.address !== me.address) {
       this.discard(false);
       return;
     }
-    void held.uploads.resume();
+    const isRenumbered = held.box !== me.box;
+    held.box = me.box;
+    if (isRenumbered && this.composing()?.phase === 'editing') {
+      void held.uploads.restart();
+    } else {
+      void held.uploads.resume();
+    }
     if (held.isAwaitingSignIn && held.pending) {
       void this.deliver(held, held.pending);
     }
@@ -427,8 +438,9 @@ export class ComposeStore {
         this.awaitSignIn(held);
         return;
       }
+      const box = held.box;
       try {
-        const { state } = await this.api.send(held.box, held.pending);
+        const { state } = await this.api.send(box, held.pending);
         if (held !== this.held()) {
           return;
         }
@@ -447,11 +459,14 @@ export class ComposeStore {
           return;
         }
         const code = codeOf(error);
-        if (code === 'signed_out') {
+        if (code === 'not_found' && box !== held.box) {
+          continue;
+        }
+        if (code === 'signed_out' || code === 'not_found') {
           this.awaitSignIn(held);
           return;
         }
-        const isSilent = code === 'network' || code === 'internal';
+        const isSilent = code === 'network' || code === 'internal' || code === 'too_slow';
         held.isOutcomeOpen ||= isSilent;
         if (isSilent || (held.isOutcomeOpen && !CLOSING.has(code))) {
           if (waits === PAUSES.length) {
@@ -526,7 +541,7 @@ export class ComposeStore {
   }
 
   private sourceOf(kind: AnswerKind, original: Original): QuoteSource {
-    const { contents, quoteAddress } = original;
+    const { contents } = original;
     const sent = receivedAt(contents.sent) ?? receivedAt(original.received);
     const date = sent ? fullDate(sent, this.words.locale) : '';
     if (kind === 'reply') {
@@ -534,7 +549,7 @@ export class ComposeStore {
       const heading = this.words
         .t('webmail.compose.quote_reply', { date, name })
         .replace(/^, /, '');
-      return { address: quoteAddress, quoted: (text) => replyQuote(heading, text) };
+      return { quoted: (text) => replyQuote(heading, text) };
     }
     const listed = (people: Person[]) => people.map(labelOf).join(', ');
     const line = (key: WordKey, value: string) => (value ? [this.words.t(key, { value })] : []);
@@ -545,15 +560,15 @@ export class ComposeStore {
       ...line('webmail.compose.quote_subject', contents.subject),
       ...line('webmail.compose.quote_to', listed(contents.to)),
     ];
-    return { address: quoteAddress, quoted: (text) => forwardQuote(headings, text) };
+    return { quoted: (text) => forwardQuote(headings, text) };
   }
 
-  private transportOf(box: string): UploadTransport {
+  private transportOf(box: () => string): UploadTransport {
     return {
-      newUpload: (upload) => this.api.newUpload(box, upload),
+      newUpload: (upload) => this.api.newUpload(box(), upload),
       piece: (upload, from, piece, signal) =>
-        this.api.uploadPiece(box, upload, from, piece, signal),
-      remove: (upload) => this.api.removeUpload(box, upload),
+        this.api.uploadPiece(box(), upload, from, piece, signal),
+      remove: (upload) => this.api.removeUpload(box(), upload),
     };
   }
 

@@ -112,6 +112,7 @@ export const WORD_KEYS = [
   'webmail.compose.error.letter_refused',
   'webmail.compose.error.letter_too_large',
   'webmail.compose.error.try_later',
+  'webmail.compose.error.letter_no_room',
   'webmail.compose.error.unavailable',
   'webmail.compose.error.no_sending',
   'webmail.compose.error.original_gone',

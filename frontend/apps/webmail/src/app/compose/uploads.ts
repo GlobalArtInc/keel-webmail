@@ -12,6 +12,7 @@ const PASSING: ReadonlySet<ErrorCode> = new Set([
   'network',
   'internal',
   'too_many_streams',
+  'too_slow',
   'try_later',
 ]);
 

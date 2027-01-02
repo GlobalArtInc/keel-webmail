@@ -4,6 +4,8 @@ export const MOST_PEOPLE = 100;
 
 const ADDRESS = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[^\s@<>()[\]\\,;:"]+$/;
 const NAMED = /^(.*)<([^<>]*)>$/;
+const QUOTE_CLOSED = /^(?:\\.|[^"\\\r\n])*"(?=[ \t]*(?:[<,;\r\n]|$))/;
+const ANGLE_CLOSED = /^[^<>\r\n]*>/;
 
 export interface Answered {
   to: string[];
@@ -32,9 +34,9 @@ export function splitList(text: string): string[] {
       continue;
     }
     if (sign === '"') {
-      isQuoted = !isQuoted;
+      isQuoted = !isQuoted && QUOTE_CLOSED.test(text.slice(index + 1));
     } else if (!isQuoted && (sign === '<' || sign === '>')) {
-      isAngled = sign === '<';
+      isAngled = sign === '<' && ANGLE_CLOSED.test(text.slice(index + 1));
     }
     held += sign;
   }
@@ -74,7 +76,7 @@ export function unique(labels: string[]): string[] {
 }
 
 export function tidied(labels: string[]): string[] {
-  return unique(rejoined(labels).flatMap(splitList));
+  return unique(splitList(labels.join(', ')));
 }
 
 export function replyPeople(original: Contents, me: string, isForAll: boolean): Answered {
@@ -110,20 +112,4 @@ function nameIn(text: string): string | null {
     return text.slice(1, -1).replace(/\\(.)/g, '$1');
   }
   return /[<>"]/.test(text) ? null : text;
-}
-
-function rejoined(labels: string[]): string[] {
-  const joined: string[] = [];
-  let open: string | null = null;
-  for (const label of labels) {
-    const held: string = open === null ? label : `${open}, ${label}`;
-    const quotes = held.replace(/\\./g, '').split('"').length - 1;
-    if (quotes % 2 === 1) {
-      open = held;
-    } else {
-      joined.push(held);
-      open = null;
-    }
-  }
-  return open === null ? joined : [...joined, open];
 }
